@@ -18,7 +18,13 @@
 
 // Only these paths share the shell. Everything else (Members, Import, login,
 // auth, API, downloads) is left to the browser.
-const SHELL_PATHS = new Set(['/', '/overview', '/admin', '/marketing', '/dashboard', '/orders', '/couriers', '/destinations', '/inventory', '/hr/jobs', '/hr/candidates', '/affiliates', '/tickets']);
+const SHELL_PATHS = new Set(['/', '/overview', '/admin', '/marketing', '/dashboard', '/orders', '/couriers', '/destinations', '/inventory',
+  '/stock-outward', '/stock-alerts', '/flipkart', '/purchase-orders', '/hr/jobs', '/hr/candidates', '/affiliates', '/tickets']);
+
+// The build this tab is running (lib/assets.js stamps it into every page). A page from another build — Briyo OS was
+// deployed since this tab loaded — is opened with a full load, so old and new scripts never share one tab.
+const buildOf = (doc) => doc.querySelector('meta[name="briyo-build"]')?.getAttribute('content') || null;
+const BUILD = buildOf(document);
 
 let ctl = new AbortController();
 let leaveFns = [];
@@ -145,6 +151,7 @@ async function swapTo(url, { push, scroll }) {
   const nextMain = doc.querySelector('.app main.page');
   const script = [...doc.querySelectorAll('body script[type="module"][src]')].pop();
   if (!nextMain || !script || !doc.querySelector('.app .sidebar')) throw new Error('page is not on the shell');
+  if (buildOf(doc) !== BUILD) throw new Error('a new version of Briyo OS: load the page in full');
   if (seq !== navSeq) return; // a newer navigation started; this one is stale
 
   const dropOldStyles = await syncStylesheets(doc);
