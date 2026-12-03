@@ -48,6 +48,7 @@ import { startStockAlerts } from './lib/stock-alerts.js';
 import { startFlipkartSync } from './lib/flipkart-sync.js';
 import { purchaseOrderPrintHtml } from './lib/po-print.js';
 import { router as inventoryRouter } from './lib/inventory-routes.js';
+import { router as customerPoRouter } from './lib/customer-pos-routes.js';
 import { ensureInventorySchema } from './lib/inventory.js';
 import { ensureOrderFinancialSnapshotSchema } from './lib/order-financial-snapshots.js';
 import { activeUsers, seedAllowedUsers, normalisePhone, bootstrapAdmins, nameFor, maskPhone } from './lib/otp.js';
@@ -531,9 +532,9 @@ app.get('/no-access', (req, res) => {
   if ((req.session?.caps || []).length) return res.redirect(homeFor(req.session.caps));
   return assets.sendPage(req, res, 'no-access.html');
 });
-const ORDER_PAGES = { '/orders': 'orders.html', '/couriers': 'couriers.html', '/destinations': 'destinations.html', '/inventory': 'inventory.html', '/stock-outward': 'stock-outward.html', '/stock-alerts': 'stock-alerts.html', '/flipkart': 'flipkart.html', '/purchase-orders': 'purchase-orders.html' };
-const PAGE_CAP = { '/orders': 'logistics.view', '/couriers': 'logistics.view', '/destinations': 'logistics.view', '/inventory': 'inventory.view', '/stock-outward': 'inventory.view', '/stock-alerts': 'inventory.view', '/flipkart': 'logistics.view', '/purchase-orders': 'inventory.view' };
-app.get(['/orders', '/orders.html', '/couriers', '/couriers.html', '/destinations', '/destinations.html', '/inventory', '/inventory.html', '/stock-outward', '/stock-outward.html', '/stock-alerts', '/stock-alerts.html', '/flipkart', '/flipkart.html', '/purchase-orders', '/purchase-orders.html'],
+const ORDER_PAGES = { '/orders': 'orders.html', '/couriers': 'couriers.html', '/destinations': 'destinations.html', '/inventory': 'inventory.html', '/stock-outward': 'stock-outward.html', '/stock-alerts': 'stock-alerts.html', '/flipkart': 'flipkart.html', '/purchase-orders': 'purchase-orders.html', '/customer-pos': 'customer-pos.html' };
+const PAGE_CAP = { '/orders': 'logistics.view', '/couriers': 'logistics.view', '/destinations': 'logistics.view', '/inventory': 'inventory.view', '/stock-outward': 'inventory.view', '/stock-alerts': 'inventory.view', '/flipkart': 'logistics.view', '/purchase-orders': 'inventory.view', '/customer-pos': 'custpo.view' };
+app.get(['/orders', '/orders.html', '/couriers', '/couriers.html', '/destinations', '/destinations.html', '/inventory', '/inventory.html', '/stock-outward', '/stock-outward.html', '/stock-alerts', '/stock-alerts.html', '/flipkart', '/flipkart.html', '/purchase-orders', '/purchase-orders.html', '/customer-pos', '/customer-pos.html'],
   (req, res, next) => requirePage(PAGE_CAP[req.path.replace(/\.html$/, '')])(req, res, next),
   (req, res) => assets.sendPage(req, res, ORDER_PAGES[req.path.replace(/\.html$/, '')]));
 // The printable purchase order (lib/po-print.js): Inventory members; the browser saves it as a PDF.
@@ -550,6 +551,8 @@ app.use('/api/couriers', requirePermission('logistics.view'), courierRouter);
 app.use('/api/destinations', requirePermission('logistics.view'), destinationRouter);
 // Inventory serves both modules: its own pages, and the stock panel of a shipment.
 app.use('/api/inventory', requirePermission(['inventory.view', 'logistics.view']), inventoryRouter);
+// Customer POs (B2B buyers' purchase orders): Operations, Warehouse and Accounts each do their step.
+app.use('/api/customer-pos', requirePermission('custpo.view'), customerPoRouter);
 app.use('/api/hr', requirePermission('hr.view'), hrRouter);
 // Marketing (Meta Ads): admins only in V1, read-only (lib/marketing-routes.js).
 app.use('/api/marketing', requirePermission('marketing.view'), marketingRouter);

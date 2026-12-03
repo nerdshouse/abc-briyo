@@ -721,13 +721,18 @@ async function renderOrdersNav(me) {
   if (!host) return;
   const logistics = hasCap(me, 'logistics.view');
   const inventory = hasCap(me, 'inventory.view');
+  const custpo = hasCap(me, 'custpo.view');
   const group = host.closest('.nav-group');
-  if (group) group.hidden = !logistics && !inventory;
-  if (!logistics && !inventory) { host.innerHTML = ''; host.dataset.html = ''; return; }
+  if (group) group.hidden = !logistics && !inventory && !custpo;
+  if (!logistics && !inventory && !custpo) { host.innerHTML = ''; host.dataset.html = ''; return; }
   // Order counts come from the Orders API, which only Logistics may read.
-  const meta = logistics ? await ordersMeta() : { ok: true, dispatchTypes: [], views: {} };
+  const [meta, poQueue] = await Promise.all([
+    logistics ? ordersMeta() : { ok: true, dispatchTypes: [], views: {} },
+    // Customer POs waiting on this member's team (Operations, Warehouse, Accounts).
+    custpo ? fetch('/api/customer-pos/queue').then((r) => r.json()).catch(() => ({})) : {},
+  ]);
   if (!meta.ok) return;
-  const html = `${logistics ? navDept('Logistics', 'truck', '/orders',
+  const html = `${custpo ? navLink('/customer-pos', 'Customer POs', 'clipboard-list', { id: 'countCustomerPos' }) : ''}${logistics ? navDept('Logistics', 'truck', '/orders',
     navLink('/orders', 'All orders')
     + Object.entries(meta.views || {}).map(([k, label]) => navLink(`/orders?view=${k}`, label, '', { count: meta.viewCounts?.[k] })).join('')
     + (meta.dispatchTypes || []).map((t) => navLink(`/orders?type=${encodeURIComponent(t.key)}`, t.label)).join('')
@@ -740,11 +745,13 @@ async function renderOrdersNav(me) {
     + navLink('/stock-alerts', 'Alerts')
     + navLink('/stock-outward', 'Stock outward'), 'inventory') : ''}`;
   // Re-rendered on every page; replaced only if something (a count) changed.
-  if (host.dataset.html === html) return;
-  host.dataset.html = html;
-  host.innerHTML = html;
-  syncSidebarActive();
-  renderIcons();
+  if (host.dataset.html !== html) {
+    host.dataset.html = html;
+    host.innerHTML = html;
+    syncSidebarActive();
+    renderIcons();
+  }
+  if (custpo) setNavCount('countCustomerPos', poQueue.waiting || 0);
 }
 
 /** Set a sidebar count badge; `alert` turns it red for work that is overdue. */

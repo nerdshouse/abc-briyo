@@ -5003,6 +5003,155 @@ await step('purchase orders: BR number suggested, PO with pack size/type per lin
   return 'empty, bad pack type and bad number refused; number upper-cased, duplicate refused (any case); suggestion = BR + year + month letter + highest series + 1; 60 received / 2 damaged → 58 stocked, batch has MRP 495 and the PO number, retry no-op; damaged > received, discrepancy without remarks, future date refused; pending 40 and the other line 50 count as incoming; 45 more → over-received by 5; COA on the batch shows on the PO and in the history; lines fixed after a receipt, header editable, stale refused; closed → other line short 50, no longer incoming, nothing more received; cancel only without receipts; price × qty + GST per line, manufacturer address and GST kept on the supplier; print shows number, product, packing style, amounts, manufacturer GST and the footer';
 });
 
+await step('customer POs: upload → warehouse packs (products + batches) → operations send back / ready → accounts invoice → warehouse AWB dispatches and deducts the held stock once; each step only by its team (403) and only at its stage (409); stale version refused; Orders and the stock panel cannot skip ahead; cancel releases stock; files checked; an ordinary order is untouched', async () => {
+  const bad = [];
+  const CP = await import('../lib/customer-pos.js');
+  const { router: cpoRouter } = await import('../lib/customer-pos-routes.js');
+  const { capabilitiesOf, homeFor } = await import('../lib/permissions.js');
+  await CP.ensureCustomerPoSchema();
+  const store = { put: async () => {}, remove: async () => {}, removed: [] };
+  store.remove = async (k) => { store.removed.push(k); };
+  const PDF = { filename: 'tata-po.pdf', buffer: COA_PDF };
+  const dest = (await listDestinations()).find((d) => d.channel === 'tata_1mg' && d.dispatch_type === 'warehouse')
+    || (await listDestinations()).find((d) => d.dispatch_type === 'warehouse');
+  const sku = (await createSku({ sku: `${TS}-CPO-${RUN7}`, product_name: 'Customer PO test' }, { actor: ACTOR })).id;
+  const b1 = (await receiveInventory({ sku_id: sku, batch_number: `CPO1-${RUN7}`, expiry_date: dayOffset(400), quantity: 30, unit_cost: 100, request_id: rid() }, { actor: ACTOR })).batchId;
+  const b2 = (await receiveInventory({ sku_id: sku, batch_number: `CPO2-${RUN7}`, expiry_date: dayOffset(600), quantity: 30, unit_cost: 100, request_id: rid() }, { actor: ACTOR })).batchId;
+  const onHand = async () => (await getSku(sku)).on_hand;
+  const ver = async (id) => (await getPool().query('SELECT version, po_stage FROM orders WHERE id = $1', [id])).rows[0];
+  const NUM = `${TEST_ORDER}-CPO-${RUN7}`;
+  const app = express();
+  app.use((req, _res, next) => { req.session = JSON.parse(req.get('x-test-session') || '{}'); next(); });
+  app.use(express.json());
+  app.use('/api/customer-pos', cpoRouter);
+  const server = app.listen(0);
+  try {
+    // Roles: who can do what.
+    const ops = capabilitiesOf({ allowed: true, roles: { logistics: 'operator' } });
+    const wh = capabilitiesOf({ allowed: true, roles: { warehouse: 'packer' } });
+    const acc = capabilitiesOf({ allowed: true, roles: { accounts: 'accountant' } });
+    if (!ops.includes('custpo.create') || !ops.includes('custpo.review') || ops.includes('custpo.pack') || ops.includes('custpo.invoice')) bad.push(`ops caps ${ops}`);
+    if (!wh.includes('custpo.pack') || !wh.includes('custpo.dispatch') || !wh.includes('inventory.view') || wh.includes('custpo.review') || wh.includes('logistics.edit')) bad.push(`warehouse caps ${wh}`);
+    if (!acc.includes('custpo.invoice') || acc.includes('custpo.pack') || acc.includes('custpo.create')) bad.push(`accounts caps ${acc}`);
+    if (homeFor(wh) !== '/customer-pos' || homeFor(acc) !== '/customer-pos') bad.push(`home ${homeFor(wh)} ${homeFor(acc)}`);
+    const pair = (await getPool().query(`SELECT pg_get_constraintdef(oid) d FROM pg_constraint WHERE conname = 'member_module_roles_pair_ok'`)).rows[0]?.d || '';
+    if (!/warehouse'::text\) AND \(role = 'packer'/.test(pair) || !/accounts'::text\) AND \(role = 'accountant'/.test(pair)) bad.push(`role constraint ${pair.slice(0, 120)}`);
+
+    // Upload: buyer, number, date and a real file; wrong files and a duplicate refused, storage cleaned up.
+    await expectErr('no buyer', () => CP.createCustomerPo({ po_number: NUM, po_date: dayOffset(0) }, PDF, { actor: ACTOR, store }), (e) => e.status === 400);
+    await expectErr('no date', () => CP.createCustomerPo({ destination_id: dest.id, po_number: NUM }, PDF, { actor: ACTOR, store }), (e) => e.status === 400);
+    await expectErr('not a pdf', () => CP.createCustomerPo({ destination_id: dest.id, po_number: NUM, po_date: dayOffset(0) }, { filename: 'po.pdf', buffer: Buffer.from('hello') }, { actor: ACTOR, store }), (e) => e.status === 400);
+    const id = await CP.createCustomerPo({ destination_id: dest.id, po_number: NUM, po_date: dayOffset(-1), note: 'Urgent' }, PDF, { actor: 'Tejal' , store });
+    const removedBefore = store.removed.length;
+    await expectErr('duplicate', () => CP.createCustomerPo({ destination_id: dest.id, po_number: NUM, po_date: dayOffset(0) }, PDF, { actor: ACTOR, store }), (e) => e.status === 409 && e.existingId === id);
+    if (store.removed.length !== removedBefore + 1) bad.push('duplicate left its file in storage');
+    let d = await CP.getCustomerPo(id);
+    if (d.po.po_stage !== 'packing' || d.po.po_date !== dayOffset(-1) || d.po.po_number !== NUM || d.po.channel !== dest.channel || d.po.destination_id !== dest.id) bad.push(`created ${JSON.stringify(d.po)}`);
+    if (d.documents.length !== 1 || d.documents[0].document_type !== 'purchase_order') bad.push('PO file');
+    if (!(await CP.listCustomerPos({ stage: 'packing' })).some((p) => p.id === id)) bad.push('not in packing list');
+    if ((await getOrder(id))?.source_order_id !== NUM) bad.push('not an order');
+
+    // HTTP: each team only its own step.
+    const base = `http://127.0.0.1:${server.address().port}/api/customer-pos`;
+    const call = async (caps, path, body = {}, method = 'POST') => {
+      const r = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', 'x-test-session': JSON.stringify({ caps, name: 'x' }) }, body: method === 'GET' ? undefined : JSON.stringify(body) });
+      return { status: r.status, body: await r.json() };
+    };
+    for (const [caps, path, label] of [[acc, `/${id}/lines`, 'accounts adds a line'], [ops, `/${id}/packed`, 'ops marks packed'], [wh, `/${id}/ready`, 'warehouse marks ready'],
+      [wh, `/${id}/send-back`, 'warehouse sends back'], [ops, `/${id}/invoice`, 'ops uploads invoice'], [acc, `/${id}/dispatch`, 'accounts dispatches'], [wh, `/${id}/cancel`, 'warehouse cancels'], [wh, '', 'warehouse uploads a PO']]) {
+      const r = await call(caps, path);
+      if (r.status !== 403) bad.push(`${label}: ${r.status}`);
+    }
+    const meta = await call(wh, '/meta', {}, 'GET');
+    if (meta.status !== 200 || !meta.body.can.pack || meta.body.can.review || !meta.body.skus.length || meta.body.buyers.length) bad.push(`meta ${meta.status}`);
+    const queue = await call(wh, '/queue', {}, 'GET');
+    if (!(queue.body.waiting >= 1)) bad.push(`queue ${JSON.stringify(queue.body)}`);
+    const ready0 = await call(ops, `/${id}/ready`, { version: (await ver(id)).version });
+    if (ready0.status !== 409) bad.push(`ready while packing: ${ready0.status}`);
+
+    // Warehouse packs: a product line (over HTTP), then batches.
+    const add = await call(wh, `/${id}/lines`, { sku_id: sku, quantity: 40 });
+    if (add.status !== 201) bad.push(`add line ${add.status} ${add.body.error}`);
+    await expectErr('packed without batches', async () => CP.markPoPacked(id, { actor: 'Warehouse', version: (await ver(id)).version }), (e) => e.status === 409 && e.needsStock);
+    // The ordinary Orders drawer cannot dispatch it now.
+    const ship = (await orderShipments(id))[0];
+    const courier0 = (await listCouriers())[0].id;
+    await expectErr('orders dispatch while packing', () => updateShipment(id, ship.id, { shipment_status: 'dispatched', courier_partner_id: courier0, tracking_id: `CPO-EARLY-${RUN7}` }, { actor: ACTOR, version: ship.version }), (e) => e.status === 409 && e.poStage === 'packing');
+    await expectErr('stale reserve', () => CP.reservePoStock(id, [{ batch_id: b1, quantity: 30 }, { batch_id: b2, quantity: 10 }], { actor: 'Warehouse', version: 0 }), (e) => e.status === 409 && e.conflict);
+    await CP.reservePoStock(id, [{ batch_id: b1, quantity: 30 }, { batch_id: b2, quantity: 10 }], { actor: 'Warehouse', version: (await ver(id)).version });
+    await expectErr('line change while held', () => addManualOrderLine(id, { sku_id: sku, quantity: 1 }, { actor: ACTOR }), (e) => e.status === 409);
+    const onHand0 = await onHand();
+    await CP.markPoPacked(id, { actor: 'Warehouse', version: (await ver(id)).version, note: 'Two batches' });
+    if ((await ver(id)).po_stage !== 'review' || (await orderShipments(id))[0].shipment_status !== 'packed') bad.push('packed stage');
+
+    // Operations: send back with a reason (reason required), then ready.
+    await expectErr('send back without reason', async () => CP.sendPoBack(id, { actor: 'Tejal', version: (await ver(id)).version, reason: ' ' }), (e) => e.status === 400);
+    await CP.sendPoBack(id, { actor: 'Tejal', version: (await ver(id)).version, reason: 'Use one batch' });
+    if ((await ver(id)).po_stage !== 'packing') bad.push('send back stage');
+    if ((await CP.getCustomerPo(id)).stock.state !== 'reserved') bad.push('send back dropped the batches');
+    await CP.releasePoStock(id, { actor: 'Warehouse', version: (await ver(id)).version });
+    await CP.reservePoStock(id, [{ batch_id: b2, quantity: 30 }, { batch_id: b1, quantity: 10 }], { actor: 'Warehouse', version: (await ver(id)).version });
+    await CP.markPoPacked(id, { actor: 'Warehouse', version: (await ver(id)).version });
+    await expectErr('invoice before ready', async () => CP.addPoInvoice(id, { invoice_number: 'INV-1' }, PDF, { actor: 'Accounts', version: (await ver(id)).version, store }), (e) => e.status === 409);
+    await CP.markPoReady(id, { actor: 'Shilpa', version: (await ver(id)).version });
+    if ((await ver(id)).po_stage !== 'invoice') bad.push('ready stage');
+    // Locked now: no line or batch changes from anywhere.
+    await expectErr('line change after ready', () => addManualOrderLine(id, { sku_id: sku, quantity: 1 }, { actor: ACTOR }), (e) => e.status === 409 && e.poStage === 'invoice');
+    await expectErr('reserve after ready', () => reserveShipmentStock(ship.id, [{ batch_id: b1, quantity: 40 }], { actor: ACTOR }), (e) => e.status === 409 && e.poStage);
+    await expectErr('release after ready', () => releaseShipmentStock(ship.id, { actor: ACTOR, guardPo: true }), (e) => e.status === 409);
+    await expectErr('dispatch before invoice', async () => CP.dispatchPo(id, { courier_partner_id: (await listCouriers())[0].id, tracking_id: `CPO-${RUN7}` }, { actor: 'Warehouse', version: (await ver(id)).version }), (e) => e.status === 409);
+
+    // Accounts: invoice number + file.
+    await expectErr('invoice without number', async () => CP.addPoInvoice(id, {}, PDF, { actor: 'Accounts', version: (await ver(id)).version, store }), (e) => e.status === 400);
+    await CP.addPoInvoice(id, { invoice_number: `INV-${RUN7}` }, { filename: 'invoice.pdf', buffer: COA_PDF }, { actor: 'Accounts', version: (await ver(id)).version, store });
+    d = await CP.getCustomerPo(id);
+    if (d.po.po_stage !== 'awb' || d.po.invoice_number !== `INV-${RUN7}` || !d.documents.some((x) => x.document_type === 'tax_invoice')) bad.push('invoice');
+    if ((await getOrder(id)).has_invoice !== true) bad.push('Orders does not see the invoice');
+
+    // Warehouse: AWB → dispatched; stock deducted exactly once (40 units).
+    await expectErr('no awb', async () => CP.dispatchPo(id, { courier_partner_id: (await listCouriers())[0].id }, { actor: 'Warehouse', version: (await ver(id)).version }), (e) => e.status === 400);
+    if (await onHand() !== onHand0) bad.push('stock moved before dispatch');
+    const courier = (await listCouriers())[0].id;
+    await CP.dispatchPo(id, { courier_partner_id: courier, tracking_id: `CPO-${RUN7}` }, { actor: 'Warehouse', version: (await ver(id)).version });
+    d = await CP.getCustomerPo(id);
+    if (d.po.po_stage !== 'dispatched' || d.po.shipment_status !== 'dispatched' || d.po.tracking_id !== `CPO-${RUN7}`) bad.push(`dispatched ${JSON.stringify(d.po)}`);
+    if (await onHand() !== onHand0 - 40) bad.push(`stock ${onHand0} → ${await onHand()}`);
+    await expectErr('dispatch twice', async () => CP.dispatchPo(id, { courier_partner_id: courier, tracking_id: `CPO-${RUN7}` }, { actor: 'Warehouse', version: (await ver(id)).version }), (e) => e.status === 409);
+    if (await onHand() !== onHand0 - 40) bad.push('deducted twice');
+    const evs = (await orderEvents(id)).map((e) => e.event_type);
+    for (const t of ['po_created', 'po_review', 'po_sent_back', 'po_invoice', 'po_awb', 'po_dispatched']) if (!evs.includes(t)) bad.push(`event ${t}`);
+
+    // A second PO: the same AWB is refused, and cancelling releases its held stock.
+    const id2 = await CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-2`, po_date: dayOffset(0) }, PDF, { actor: 'Tejal', store });
+    await addManualOrderLine(id2, { sku_id: sku, quantity: 5 }, { actor: 'Warehouse' });
+    await CP.reservePoStock(id2, [{ batch_id: b1, quantity: 5 }], { actor: 'Warehouse', version: (await ver(id2)).version });
+    const reserved = (await getSku(sku)).reserved;
+    await expectErr('cancel without reason', async () => CP.cancelPo(id2, { actor: 'Tejal', version: (await ver(id2)).version }), (e) => e.status === 400);
+    await CP.cancelPo(id2, { actor: 'Tejal', version: (await ver(id2)).version, reason: 'Buyer withdrew' });
+    if ((await getSku(sku)).reserved !== reserved - 5) bad.push('cancel kept the reservation');
+    const o2 = await getOrder(id2);
+    if (o2.order_status !== 'cancelled' || (await ver(id2)).po_stage !== 'cancelled') bad.push('cancel state');
+    await expectErr('cancel twice', async () => CP.cancelPo(id2, { actor: 'Tejal', version: (await ver(id2)).version, reason: 'x' }), (e) => e.status === 409);
+    if (await onHand() !== onHand0 - 40) bad.push('cancel moved stock');
+
+    // An ordinary order is untouched by the PO rules.
+    const plain = await createOrder({ ...R('retailers'), channel: 'retailers', source_order_id: `${NUM}-PLAIN`, order_date: NOW() }, { actor: ACTOR });
+    await addManualOrderLine(plain, { sku_id: sku, quantity: 1 }, { actor: ACTOR });
+    const ps = (await orderShipments(plain))[0];
+    await reserveShipmentStock(ps.id, [{ batch_id: b1, quantity: 1 }], { actor: ACTOR });
+    await releaseShipmentStock(ps.id, { actor: ACTOR, guardPo: true });
+    if (await CP.getCustomerPo(plain)) bad.push('plain order listed as a PO');
+    const plainRes = await call(wh, `/${plain}/lines`, { sku_id: sku, quantity: 1 });
+    if (plainRes.status !== 404) bad.push(`warehouse edits an ordinary order: ${plainRes.status}`);
+  } finally {
+    server.close();
+  }
+  const page = await fsp.readFile(new URL('../public/customer-pos.js', import.meta.url), 'utf8');
+  if (!page.includes('/api/customer-pos') || !page.includes("data-act=\"dispatch\"")) bad.push('page');
+  if (bad.length) throw new Error(bad.join('; '));
+  return 'roles: ops upload/review, warehouse pack/AWB, accounts invoice (403 otherwise); bad file, no buyer/date, duplicate refused (file removed); packing needs every unit held; Orders and the stock panel cannot dispatch, reserve or release early; send back keeps batches; locked after ready; invoice needs a number; AWB dispatch deducts 40 once; same PO twice refused; cancel releases 5; ordinary orders unaffected';
+});
+
 await step('Receive return: a dispatched parcel that came back is put back per batch it left from — sellable to stock, damaged held; never more than left; one transaction; idempotent; logged on the order', async () => {
   const bad = [];
   const { receiveShipmentReturn } = await import('../lib/inventory-inbound.js');
@@ -9912,8 +10061,10 @@ const completeTestProfiles = () => getPool().query(`UPDATE allowed_users SET ema
 await step('rbac: capability matrix — every module role grants exactly its capabilities', async () => {
   const caps = (roles, admin = false) => capabilitiesOf({ allowed: true, admin, roles });
   const want = {
-    'logistics:viewer': ['logistics.view'], 'logistics:operator': ['logistics.view', 'logistics.edit'],
-    'logistics:manager': ['logistics.view', 'logistics.edit', 'logistics.setup'],
+    // Operations (Logistics operators and managers) also upload and check customer POs.
+    'logistics:viewer': ['logistics.view'], 'logistics:operator': ['logistics.view', 'logistics.edit', 'custpo.view', 'custpo.create', 'custpo.review'],
+    'logistics:manager': ['logistics.view', 'logistics.edit', 'logistics.setup', 'custpo.view', 'custpo.create', 'custpo.review'],
+    'warehouse:packer': ['inventory.view', 'custpo.view', 'custpo.pack', 'custpo.dispatch'], 'accounts:accountant': ['custpo.view', 'custpo.invoice'],
     'inventory:viewer': ['inventory.view'], 'inventory:operator': ['inventory.view', 'inventory.move'],
     'inventory:manager': ['inventory.view', 'inventory.move', 'inventory.catalog'],
     'support:agent': ['support.work'], 'support:lead': ['support.work'],
@@ -9925,7 +10076,7 @@ await step('rbac: capability matrix — every module role grants exactly its cap
   if (caps({}, true).join() !== CAPABILITIES.join()) throw new Error('admin is not all');
   if (capabilitiesOf({ allowed: false, admin: true, roles: {} }).length) throw new Error('disallowed member has capabilities');
   if (caps({ bogus: 'manager' }).length || caps({ logistics: 'agent' }).length) throw new Error('unknown module/role granted something');
-  return '8 module roles + admin + unknown/disallowed';
+  return '10 module roles + admin + unknown/disallowed';
 });
 await step('rbac: migrated access equals the old role rules — nothing expanded, nothing lost', async () => {
   // What the backfill gives each old role, and what each old rule maps to.
@@ -9941,7 +10092,8 @@ await step('rbac: migrated access equals the old role rules — nothing expanded
     };
     for (const k of Object.keys(OLD)) if (OLD[k](role) !== now[k]) throw new Error(`${role}: ${k} was ${OLD[k](role)}, now ${now[k]}`);
     // No capability beyond what the old role reached.
-    const allowed = new Set([...(OLD.orders(role) ? ['logistics.view', 'logistics.edit', 'inventory.view'] : []),
+    // The one deliberate addition since: Logistics operators (Operations) work customer POs, a step of order handling.
+    const allowed = new Set([...(OLD.orders(role) ? ['logistics.view', 'logistics.edit', 'inventory.view', 'custpo.view', 'custpo.create', 'custpo.review'] : []),
       ...(OLD.recovery(role) ? ['support.work'] : []), ...(OLD.adminOnly(role) ? CAPABILITIES : [])]);
     const extra = c.filter((x) => !allowed.has(x));
     if (extra.length) throw new Error(`${role} gained ${extra}`);

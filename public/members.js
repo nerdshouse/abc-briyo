@@ -33,7 +33,9 @@ const FIELD = { name: 'name', email: 'email', photo: 'photo' };
 const FIELD_LABEL = { name: 'full name', email: 'email', photo: 'profile photo' };
 const CAP_LABEL = {
   'logistics.view': 'See orders and shipments', 'logistics.edit': 'Create and update orders and shipments', 'logistics.setup': 'Manage couriers and destinations',
-  'inventory.view': 'See stock and SKUs', 'inventory.move': 'Receive, adjust and transfer stock', 'inventory.catalog': 'Manage SKUs, suppliers and warehouses',
+  'custpo.view': 'See customer POs', 'custpo.create': 'Upload and cancel customer POs', 'custpo.review': 'Check packed POs and mark ready for dispatch',
+  'custpo.pack': 'Pack customer POs (products and batches)', 'custpo.dispatch': 'Enter the AWB and dispatch customer POs', 'custpo.invoice': 'Upload tax invoices for customer POs',
+    'inventory.view': 'See stock and SKUs', 'inventory.move': 'Receive, adjust and transfer stock', 'inventory.catalog': 'Manage SKUs, suppliers and warehouses',
   'support.work': 'Work the cart recovery board', 'hr.view': 'See jobs and candidates', 'hr.manage': 'Manage jobs and applications', 'marketing.view': 'See Meta Ads performance (read-only)',
 };
 
