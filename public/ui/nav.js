@@ -19,7 +19,7 @@
 // Only these paths share the shell. Everything else (Members, Import, login,
 // auth, API, downloads) is left to the browser.
 const SHELL_PATHS = new Set(['/', '/overview', '/admin', '/marketing', '/dashboard', '/orders', '/couriers', '/destinations', '/inventory',
-  '/stock-outward', '/stock-alerts', '/flipkart', '/purchase-orders', '/hr/jobs', '/hr/candidates', '/affiliates', '/tickets']);
+  '/stock-outward', '/stock-alerts', '/flipkart', '/purchase-orders', '/customer-pos', '/hr/jobs', '/hr/candidates', '/affiliates', '/tickets']);
 
 // The build this tab is running (lib/assets.js stamps it into every page). A page from another build — Briyo OS was
 // deployed since this tab loaded — is opened with a full load, so old and new scripts never share one tab.
