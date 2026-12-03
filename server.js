@@ -57,6 +57,7 @@ import { driver } from './lib/whatsapp.js';
 import { startKeepAlive } from './lib/keepalive.js';
 import { startSlaAlerts, isIngestSilent } from './lib/sla-alert.js';
 import { startShopifyPoll, pollShopifyOnce } from './lib/shopify-poll.js';
+import { createAssets } from './lib/assets.js';
 import { startShopifyOrdersPoll } from './lib/shopify-orders.js';
 import { startAmazonOrdersPoll } from './lib/amazon-orders.js';
 import { receiveOrdersCreate, processWebhookDelivery, startShopifyWebhookSweep } from './lib/shopify-webhooks.js';
@@ -70,6 +71,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, 'public');
 const app = express();
 const MOCK = isMockMode();
+// Every page, script and stylesheet, read once and stamped with this build's id (lib/assets.js).
+const assets = createAssets(PUBLIC);
 
 app.set('trust proxy', 1);
 // careers.briyo.xyz — the public Careers surface of this app. First, before any
@@ -79,6 +82,19 @@ app.use(careersHost);
 // The affiliate click host (AFFILIATE_CLICK_HOST, e.g. go.briyo.xyz): the same isolation. It answers only
 // GET /r/:affiliatePublicId (record a click, 302 to the storefront) and /healthz; everything else is a 404.
 app.use(clickHost);
+
+// Briyo OS itself (the careers and click hosts above set their own): HTTPS only, never framed, no type sniffing,
+// and other sites are not told which Briyo OS page a link was followed from.
+app.use((_req, res, next) => {
+  res.set({
+    'Strict-Transport-Security': 'max-age=31536000',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "frame-ancestors 'none'",
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'same-origin',
+  });
+  next();
+});
 
 /**
  * The webhook takes the body as raw text and parses it itself, so a malformed
@@ -440,9 +456,13 @@ app.get('/api/webhook/gokwik/order-completed', (_req, res) =>
   res.json({ ok: true, message: 'GoKwik order-completed receiver. POST here to auto-mark carts recovered.' }));
 
 // --- public: login page and its assets --------------------------------------
-app.get('/login', (_req, res) => res.sendFile(path.join(PUBLIC, 'login.html')));
+app.get('/login', (req, res) => assets.sendPage(req, res, 'login.html'));
+// Stamped copies (?v=<build>, lib/assets.js) are cached by the browser; plain URLs are served as before.
+app.use(assets.middleware({ only: ['/login.js', '/styles.css'], pages: false }));
 app.use('/login.js', express.static(path.join(PUBLIC, 'login.js')));
 app.use('/styles.css', express.static(path.join(PUBLIC, 'styles.css')));
+// Inter (public/ui.css @font-face). The file names carry the font version, so they never change in place.
+app.use('/fonts', express.static(path.join(PUBLIC, 'fonts'), { index: false, fallthrough: false, immutable: true, maxAge: '365d' }));
 // The Briyo Supplements logo and icons: public, so the sign-in page and the favicon can use them.
 app.use('/brand', express.static(path.join(PUBLIC, 'brand'), { index: false, fallthrough: false, maxAge: '7d' }));
 app.get('/favicon.ico', (_req, res) => res.redirect(301, '/brand/briyo-logo-square.png'));
@@ -458,7 +478,7 @@ app.use(requireAuth);
 const profileError = (res, err) => (err.status && err.status < 500
   ? res.status(err.status).json({ ok: false, error: err.message, field: err.field, conflict: err.conflict })
   : fail(res, err));
-app.get('/profile', (_req, res) => res.sendFile(path.join(PUBLIC, 'profile.html')));
+app.get('/profile', (req, res) => assets.sendPage(req, res, 'profile.html'));
 app.get('/api/profile', async (req, res) => {
   try { res.json({ ok: true, profile: await getProfile(req.session.phone), home: homeFor(req.session.caps || []) }); }
   catch (err) { profileError(res, err); }
@@ -509,13 +529,13 @@ app.get(['/', '/index.html'], requirePage('support.work'));
 app.use(['/api/carts', '/api/status', '/api/reasons'], requirePermission('support.work'));
 app.get('/no-access', (req, res) => {
   if ((req.session?.caps || []).length) return res.redirect(homeFor(req.session.caps));
-  return res.sendFile(path.join(PUBLIC, 'no-access.html'));
+  return assets.sendPage(req, res, 'no-access.html');
 });
 const ORDER_PAGES = { '/orders': 'orders.html', '/couriers': 'couriers.html', '/destinations': 'destinations.html', '/inventory': 'inventory.html', '/stock-outward': 'stock-outward.html', '/stock-alerts': 'stock-alerts.html', '/flipkart': 'flipkart.html', '/purchase-orders': 'purchase-orders.html' };
 const PAGE_CAP = { '/orders': 'logistics.view', '/couriers': 'logistics.view', '/destinations': 'logistics.view', '/inventory': 'inventory.view', '/stock-outward': 'inventory.view', '/stock-alerts': 'inventory.view', '/flipkart': 'logistics.view', '/purchase-orders': 'inventory.view' };
 app.get(['/orders', '/orders.html', '/couriers', '/couriers.html', '/destinations', '/destinations.html', '/inventory', '/inventory.html', '/stock-outward', '/stock-outward.html', '/stock-alerts', '/stock-alerts.html', '/flipkart', '/flipkart.html', '/purchase-orders', '/purchase-orders.html'],
   (req, res, next) => requirePage(PAGE_CAP[req.path.replace(/\.html$/, '')])(req, res, next),
-  (req, res) => res.sendFile(path.join(PUBLIC, ORDER_PAGES[req.path.replace(/\.html$/, '')])));
+  (req, res) => assets.sendPage(req, res, ORDER_PAGES[req.path.replace(/\.html$/, '')]));
 // The printable purchase order (lib/po-print.js): Inventory members; the browser saves it as a PDF.
 app.get('/purchase-orders/:id(\\d+)/print', requirePage('inventory.view'), async (req, res) => {
   try {
@@ -533,11 +553,11 @@ app.use('/api/inventory', requirePermission(['inventory.view', 'logistics.view']
 app.use('/api/hr', requirePermission('hr.view'), hrRouter);
 // Marketing (Meta Ads): admins only in V1, read-only (lib/marketing-routes.js).
 app.use('/api/marketing', requirePermission('marketing.view'), marketingRouter);
-app.get('/marketing', requirePage('marketing.view'), (_req, res) => res.sendFile(path.join(PUBLIC, 'marketing.html')));
+app.get('/marketing', requirePage('marketing.view'), (req, res) => assets.sendPage(req, res, 'marketing.html'));
 // Briyo OS overview: every signed-in member with a department. The API returns
 // only the departments the caller may see (lib/overview.js); nothing else.
 app.get('/overview', (req, res) => ((req.session?.caps || []).length
-  ? res.sendFile(path.join(PUBLIC, 'overview.html')) : res.redirect('/no-access')));
+  ? assets.sendPage(req, res, 'overview.html') : res.redirect('/no-access')));
 app.get('/api/overview', async (req, res) => {
   try {
     res.set('Cache-Control', 'private, no-store');
@@ -550,21 +570,23 @@ app.get('/api/overview', async (req, res) => {
 
 // HR pages: one page, two views (jobs, candidates). The careers host never gets here.
 app.get('/hr', requirePage('hr.view'), (_req, res) => res.redirect('/hr/jobs'));
-app.get(['/hr/jobs', '/hr/candidates'], requirePage('hr.view'), (_req, res) => res.sendFile(path.join(PUBLIC, 'hr.html')));
+app.get(['/hr/jobs', '/hr/candidates'], requirePage('hr.view'), (req, res) => assets.sendPage(req, res, 'hr.html'));
 
 // Affiliates (internal admin): one page, list and detail; the detail is addressed
 // by the opaque public id. Reading needs affiliate.view, changes affiliate.manage.
 app.use('/api/affiliates', requirePermission('affiliate.view'), affiliateRouter);
-app.get(['/affiliates', '/affiliates/:publicId([A-Za-z0-9]{6,12})'], requirePage('affiliate.view'), (_req, res) => res.sendFile(path.join(PUBLIC, 'affiliates.html')));
+app.get(['/affiliates', '/affiliates/:publicId([A-Za-z0-9]{6,12})'], requirePage('affiliate.view'), (req, res) => assets.sendPage(req, res, 'affiliates.html'));
 // Affiliate payouts and TDS: money, so finance staff (affiliate.payouts) and admins only.
-app.get(['/affiliate-payouts', '/affiliate-payouts.html'], requirePage('affiliate.payouts'), (_req, res) => res.sendFile(path.join(PUBLIC, 'affiliate-payouts.html')));
-app.get(['/affiliate-report', '/affiliate-report.html'], requirePage('affiliate.view'), (_req, res) => res.sendFile(path.join(PUBLIC, 'affiliate-report.html')));
+app.get(['/affiliate-payouts', '/affiliate-payouts.html'], requirePage('affiliate.payouts'), (req, res) => assets.sendPage(req, res, 'affiliate-payouts.html'));
+app.get(['/affiliate-report', '/affiliate-report.html'], requirePage('affiliate.view'), (req, res) => assets.sendPage(req, res, 'affiliate-report.html'));
 
 // Tickets: every signed-in member (no module role needed) raises tickets and sees their own; the ticket owner (the
 // founder) and admins see and manage all. Who may do what is checked in lib/tickets.js on every request.
 app.use('/api/tickets', ticketsRouter);
-app.get(['/tickets', '/tickets.html'], (_req, res) => res.sendFile(path.join(PUBLIC, 'tickets.html')));
+app.get(['/tickets', '/tickets.html'], (req, res) => assets.sendPage(req, res, 'tickets.html'));
 
+// Pages and stamped scripts/stylesheets (lib/assets.js); anything else in public/ as a plain static file.
+app.use(assets.middleware());
 app.use(express.static(PUBLIC));
 
 function fail(res, err, code = 500) {
@@ -796,7 +818,7 @@ app.get('/api/carts.csv', requirePermission('support.work'), async (req, res) =>
 // Member management — admins only
 // =========================================================================
 
-app.get('/admin', requireAdminPage, (_req, res) => res.sendFile(path.join(PUBLIC, 'admin.html')));
+app.get('/admin', requireAdminPage, (req, res) => assets.sendPage(req, res, 'admin.html'));
 
 function requireAdminPage(req, res, next) {
   if (req.session?.isAdmin) return next();
@@ -805,12 +827,12 @@ function requireAdminPage(req, res, next) {
     `<a href="${homeFor(req.session?.caps || [])}">Back</a></p>`);
 }
 
-app.get('/dashboard', requireAdminPage, (_req, res) => res.sendFile(path.join(PUBLIC, 'dashboard.html')));
+app.get('/dashboard', requireAdminPage, (req, res) => assets.sendPage(req, res, 'dashboard.html'));
 
 // Recovery verification (Support): recovered carts against the Shopify orders already imported. Admin-only, like the
 // dashboard: it shows every agent's carts with customer phones and order money. Read-only except a person's decision
 // on a proposed match (lib/recovery-verification.js).
-app.get('/recovery-verification', requireAdminPage, (_req, res) => res.sendFile(path.join(PUBLIC, 'recovery.html')));
+app.get('/recovery-verification', requireAdminPage, (req, res) => assets.sendPage(req, res, 'recovery.html'));
 app.get('/api/recovery-verification', requireAdmin, async (req, res) => {
   try {
     if (MOCK) return res.status(400).json({ ok: false, error: 'Recovery verification needs a database.' });
@@ -906,7 +928,7 @@ app.get('/api/admin/carts', requireAdmin, async (req, res) => {
   } catch (err) { return fail(res, err); }
 });
 
-app.get('/import', requireAdminPage, (_req, res) => res.sendFile(path.join(PUBLIC, 'import.html')));
+app.get('/import', requireAdminPage, (req, res) => assets.sendPage(req, res, 'import.html'));
 
 /**
  * Import a Shopify abandoned-checkout CSV export.

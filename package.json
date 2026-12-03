@@ -11,7 +11,8 @@
     "otp:probe": "node scripts/probe-11za.js",
     "db:check": "node scripts/db-check.js",
     "db:renormalize": "node scripts/renormalize.js",
-    "db:seed-dev": "node scripts/seed-dev.js"
+    "db:seed-dev": "node scripts/seed-dev.js",
+    "icons:build": "node scripts/build-icons.js"
   },
   "dependencies": {
     "cookie-parser": "^1.4.7",
@@ -21,5 +22,8 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "lucide": "0.469.0"
   }
 }
