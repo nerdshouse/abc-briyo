@@ -39,13 +39,29 @@
       <div id="alerts"></div>
 
       <div class="filters so-filters">
-        <div class="seg" role="tablist" aria-label="Stage" id="tabs"></div>
+        <select class="select" id="fMonth" aria-label="Month (PO date)"><option value="">All months</option></select>
+        <select class="select" id="fChannel" aria-label="Buyer"><option value="">All buyers</option></select>
+        <select class="select" id="fDest" aria-label="Location"><option value="">All locations</option></select>
         <input class="input" id="fQ" type="search" placeholder="PO number, buyer or AWB" aria-label="Search" />
+        <div class="seg" role="tablist" aria-label="View" id="viewSeg">
+          <button type="button" class="active" data-view="list" role="tab">POs</button>
+          <button type="button" data-view="flow" role="tab">Flow by location</button>
+        </div>
       </div>
-      <section class="card"><div class="table-wrap"><table class="table">
-        <thead><tr><th>PO number</th><th>PO date</th><th>Buyer</th><th class="r">Products</th><th class="r">Units</th><th>Stage</th><th>Waiting on</th><th>Invoice</th><th>AWB</th><th>Last step</th></tr></thead>
-        <tbody id="rows"><tr><td colspan="10"><div class="empty-note" role="status">Loading…</div></td></tr></tbody>
-      </table></div></section>
+      <section id="listView">
+        <div class="filters"><div class="seg" role="tablist" aria-label="Stage" id="tabs"></div></div>
+        <section class="card"><div class="table-wrap"><table class="table">
+          <thead><tr><th>PO number</th><th>PO date</th><th>Buyer</th><th class="r">Products</th><th class="r">Units</th><th>Stage</th><th>Waiting on</th><th>Invoice</th><th>AWB</th><th>Last step</th></tr></thead>
+          <tbody id="rows"><tr><td colspan="10"><div class="empty-note" role="status">Loading…</div></td></tr></tbody>
+        </table></div></section>
+      </section>
+      <section id="flowView" hidden>
+        <p class="page-sub" id="flowSub"></p>
+        <section class="card"><div class="table-wrap"><table class="table">
+          <thead><tr><th>Location</th><th class="r">POs</th><th class="r">Packing</th><th class="r">Ops review</th><th class="r">Invoice</th><th class="r">AWB</th><th class="r">Dispatched</th><th class="r">Cancelled</th><th class="r">Units packed</th></tr></thead>
+          <tbody id="flowRows"></tbody>
+        </table></div></section>
+      </section>
     </main>
   </div>
 </div>

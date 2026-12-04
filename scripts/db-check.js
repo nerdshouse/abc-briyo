@@ -5134,6 +5134,39 @@ await step('customer POs: upload → warehouse packs (products + batches) → op
     await expectErr('cancel twice', async () => CP.cancelPo(id2, { actor: 'Tejal', version: (await ver(id2)).version, reason: 'x' }), (e) => e.status === 409);
     if (await onHand() !== onHand0 - 40) bad.push('cancel moved stock');
 
+    // Excel and CSV POs (buyers like Reliance and Zepto send spreadsheets); a renamed file is still refused; the invoice stays PDF/image.
+    const XLSX_BUF = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('....[Content_Types].xml....xl/workbook.xml....', 'latin1')]);
+    const XLS_BUF = Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(64), Buffer.from('Workbook', 'utf16le')]);
+    const idX = await CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-X`, po_date: '2026-11-15' }, { filename: 'reliance.xlsx', buffer: XLSX_BUF }, { actor: 'Tejal', store });
+    const idXls = await CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-XLS`, po_date: '2026-11-16' }, { filename: 'old.xls', buffer: XLS_BUF }, { actor: 'Tejal', store });
+    const idCsv = await CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-CSV`, po_date: '2026-11-20' }, { filename: 'zepto.csv', buffer: Buffer.from('sku,qty\nD3,10\n') }, { actor: 'Tejal', store });
+    const docType = async (oid) => (await CP.getCustomerPo(oid)).documents[0]?.mime_type;
+    if (await docType(idX) !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || await docType(idXls) !== 'application/vnd.ms-excel' || await docType(idCsv) !== 'text/csv') bad.push('spreadsheet types');
+    await expectErr('docx renamed xlsx', () => CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-BADX`, po_date: dayOffset(0) }, { filename: 'po.xlsx', buffer: Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('word/document.xml')]) }, { actor: ACTOR, store }), (e) => e.status === 400);
+    await expectErr('binary csv', () => CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-BADC`, po_date: dayOffset(0) }, { filename: 'po.csv', buffer: Buffer.from([0x41, 0x00, 0xff]) }, { actor: ACTOR, store }), (e) => e.status === 400);
+    await expectErr('exe', () => CP.createCustomerPo({ destination_id: dest.id, po_number: `${NUM}-EXE`, po_date: dayOffset(0) }, { filename: 'po.exe', buffer: Buffer.from('MZ') }, { actor: ACTOR, store }), (e) => e.status === 400);
+
+    // Filters: month (PO date), buyer and location; tab counts follow them; the monthly flow per location.
+    const nov = await CP.listCustomerPos({ month: '2026-11', destination: dest.id, q: NUM });
+    if (nov.map((x) => x.id).sort().join() !== [idX, idXls, idCsv].sort().join()) bad.push(`month filter ${nov.map((x) => x.po_number)}`);
+    const novCounts = await CP.poCounts({ month: '2026-11', destination: dest.id, q: NUM });
+    if (novCounts.packing !== 3 || novCounts.all !== 3) bad.push(`month counts ${JSON.stringify(novCounts)}`);
+    if ((await CP.listCustomerPos({ channel: 'no-such-buyer' })).length) bad.push('buyer filter');
+    const flow = (await CP.poFlowByLocation({ month: '2026-11', q: NUM })).find((r) => r.destination_id === dest.id);
+    if (!flow || flow.total !== 3 || flow.packing !== 3) bad.push(`flow ${JSON.stringify(flow)}`);
+    const opts = await CP.poFilterOptions();
+    if (!opts.months.includes('2026-11') || !opts.locations.some((l) => l.id === dest.id) || !opts.channels.some((c) => c.key === dest.channel)) bad.push('filter options');
+    const fr = await call(acc, `/flow?month=2026-11&q=${encodeURIComponent(NUM)}`, {}, 'GET');
+    if (fr.status !== 200 || !fr.body.rows.some((r) => r.destination_id === dest.id && r.total === 3)) bad.push(`flow route ${fr.status}`);
+    const lr = await call(wh, `/?month=2026-11&destination=${dest.id}&q=${encodeURIComponent(NUM)}&stage=packing`, {}, 'GET');
+    if (lr.status !== 200 || lr.body.pos.length !== 3 || lr.body.counts.packing !== 3) bad.push(`list route ${lr.status}`);
+    // Cancel with remarks: the remarks show on the PO and in the list.
+    await CP.cancelPo(idCsv, { actor: 'Shilpa', version: (await ver(idCsv)).version, reason: 'Duplicate of the Excel PO' });
+    const gone = (await CP.listCustomerPos({ stage: 'cancelled', q: `${NUM}-CSV` }))[0];
+    if (gone?.cancel_reason !== 'Duplicate of the Excel PO' || gone?.cancelled_by !== 'Shilpa') bad.push(`cancel remarks ${JSON.stringify(gone)}`);
+    const cr = await call(wh, `/${idX}/cancel`, { version: (await ver(idX)).version, reason: 'x' });
+    if (cr.status !== 403) bad.push(`warehouse cancels ${cr.status}`);
+
     // An ordinary order is untouched by the PO rules.
     const plain = await createOrder({ ...R('retailers'), channel: 'retailers', source_order_id: `${NUM}-PLAIN`, order_date: NOW() }, { actor: ACTOR });
     await addManualOrderLine(plain, { sku_id: sku, quantity: 1 }, { actor: ACTOR });
@@ -5149,7 +5182,7 @@ await step('customer POs: upload → warehouse packs (products + batches) → op
   const page = await fsp.readFile(new URL('../public/customer-pos.js', import.meta.url), 'utf8');
   if (!page.includes('/api/customer-pos') || !page.includes("data-act=\"dispatch\"")) bad.push('page');
   if (bad.length) throw new Error(bad.join('; '));
-  return 'roles: ops upload/review, warehouse pack/AWB, accounts invoice (403 otherwise); bad file, no buyer/date, duplicate refused (file removed); packing needs every unit held; Orders and the stock panel cannot dispatch, reserve or release early; send back keeps batches; locked after ready; invoice needs a number; AWB dispatch deducts 40 once; same PO twice refused; cancel releases 5; ordinary orders unaffected';
+  return 'roles: ops upload/review, warehouse pack/AWB, accounts invoice (403 otherwise); bad file, no buyer/date, duplicate refused (file removed); packing needs every unit held; Orders and the stock panel cannot dispatch, reserve or release early; send back keeps batches; locked after ready; invoice needs a number; AWB dispatch deducts 40 once; same PO twice refused; cancel releases 5; Excel (XLSX/XLS) and CSV POs accepted, renamed/binary files refused; month, buyer and location filters with matching counts; flow by location; cancel remarks shown; ordinary orders unaffected';
 });
 
 await step('Receive return: a dispatched parcel that came back is put back per batch it left from — sellable to stock, damaged held; never more than left; one transaction; idempotent; logged on the order', async () => {
