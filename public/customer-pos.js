@@ -8,7 +8,10 @@ import { $, $$, esc, count, icon, renderIcons, initShell, pageFetch } from './ui
 import { istDateTime, formatDayKey } from './ui/ist.js';
 
 const fetch = pageFetch();
-const state = { me: null, meta: null, list: [], tab: null, open: null, busy: false };
+const state = { me: null, meta: null, list: [], counts: null, tab: null, view: 'list', open: null, busy: false };
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const monthLabel = (m) => `${MONTHS[Number(m.slice(5, 7)) - 1]} ${m.slice(0, 4)}`;
+const VIEWABLE = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 const day = (d) => (d ? formatDayKey(d) : '—');
 const opt = (v, label, sel = false) => `<option value="${esc(v)}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
 const TEAM = { warehouse: 'Warehouse', operations: 'Operations', accounts: 'Accounts' };
@@ -44,26 +47,79 @@ function defaultTab() {
 }
 
 function renderTabs() {
-  const c = state.meta.counts;
+  const c = state.counts || state.meta.counts;
   $('#tabs').innerHTML = TABS.map((t) => `<button type="button" role="tab" data-tab="${t}" class="${state.tab === t ? 'active' : ''}" aria-selected="${state.tab === t}">${esc(t === 'all' ? 'All' : state.meta.stageLabels[t])}${c[t] ? ` · ${count(c[t])}` : ''}</button>`).join('');
 }
 
-async function load() {
-  const u = new URLSearchParams({ stage: state.tab });
+/** The month, buyer, location and search filters, as query parameters. */
+function filterParams() {
+  const u = new URLSearchParams();
+  for (const [k, id] of [['month', 'fMonth'], ['channel', 'fChannel'], ['destination', 'fDest']]) if ($(`#${id}`).value) u.set(k, $(`#${id}`).value);
   if ($('#fQ').value.trim()) u.set('q', $('#fQ').value.trim());
-  state.list = (await api(`/api/customer-pos?${u}`)).pos;
+  return u;
+}
+const filtered = () => ['fMonth', 'fChannel', 'fDest', 'fQ'].some((id) => $(`#${id}`).value.trim());
+
+function fillFilters() {
+  const f = state.meta.filters;
+  const keep = (id) => $(`#${id}`).value;
+  const m = keep('fMonth'); const ch = keep('fChannel'); const d = keep('fDest');
+  $('#fMonth').innerHTML = opt('', 'All months') + f.months.map((x) => opt(x, monthLabel(x), x === m)).join('');
+  $('#fChannel').innerHTML = opt('', 'All buyers') + f.channels.map((x) => opt(x.key, x.label, x.key === ch)).join('');
+  fillLocations(d);
+}
+function fillLocations(selected = '') {
+  const ch = $('#fChannel').value;
+  const list = state.meta.filters.locations.filter((l) => !ch || l.channel === ch);
+  $('#fDest').innerHTML = opt('', 'All locations') + list.map((l) => opt(l.id, l.name, String(l.id) === String(selected))).join('');
+}
+
+async function refresh() {
+  return state.view === 'flow' ? loadFlow() : load();
+}
+
+/** Monthly flow across locations: each location's POs by stage for the chosen month and buyer. */
+async function loadFlow() {
+  const u = filterParams();
+  const rows = (await api(`/api/customer-pos/flow?${u}`)).rows;
+  const month = $('#fMonth').value;
+  $('#flowSub').textContent = `${month ? monthLabel(month) : 'All months'} (by PO date)${$('#fChannel').value ? ` · ${$('#fChannel').selectedOptions[0].text}` : ''}. Click a location to see its POs.`;
+  const cell = (n) => `<td class="r num">${n ? count(n) : '—'}</td>`;
+  const total = rows.reduce((t, r) => { for (const k of ['total', 'packing', 'review', 'invoice', 'awb', 'dispatched', 'cancelled', 'units']) t[k] = (t[k] || 0) + r[k]; return t; }, {});
+  $('#flowRows').innerHTML = rows.length ? rows.map((r) => `<tr data-loc="${r.destination_id ?? ''}" data-ch="${esc(r.channel)}" tabindex="0" style="cursor:pointer">
+      <td>${esc(r.destination_name)}<div class="soft" style="font-size:12px">${esc(r.channel_label)}</div></td>
+      <td class="r num"><b>${count(r.total)}</b></td>${cell(r.packing)}${cell(r.review)}${cell(r.invoice)}${cell(r.awb)}${cell(r.dispatched)}${cell(r.cancelled)}${cell(r.units)}</tr>`).join('')
+      + `<tr><td><b>Total</b></td><td class="r num"><b>${count(total.total)}</b></td>${cell(total.packing)}${cell(total.review)}${cell(total.invoice)}${cell(total.awb)}${cell(total.dispatched)}${cell(total.cancelled)}${cell(total.units)}</tr>`
+    : '<tr><td colspan="9"><div class="empty-note"><b>No POs for these filters.</b></div></td></tr>';
+}
+
+function setView(view) {
+  state.view = view;
+  for (const b of $$('#viewSeg [data-view]')) b.classList.toggle('active', b.dataset.view === view);
+  $('#listView').hidden = view !== 'list';
+  $('#flowView').hidden = view !== 'flow';
+  refresh().catch((err) => note(err.message));
+}
+
+async function load() {
+  const u = filterParams();
+  u.set('stage', state.tab);
+  const r = await api(`/api/customer-pos?${u}`);
+  state.list = r.pos;
+  state.counts = r.counts;
+  renderTabs();
   $('#rows').innerHTML = state.list.length ? state.list.map((p) => {
     const team = state.meta.stageTeam[p.po_stage];
     return `<tr data-id="${p.id}" tabindex="0" style="cursor:pointer">
       <td class="mono"><b>${esc(p.po_number)}</b></td><td>${esc(day(p.po_date))}</td>
       <td>${esc(p.channel_label)}${p.destination_name ? `<div class="soft" style="font-size:12px">${esc(p.destination_name)}</div>` : ''}</td>
       <td class="r num">${p.line_count ? count(p.line_count) : '—'}</td><td class="r num">${p.total_quantity ? count(p.total_quantity) : '—'}</td>
-      <td>${stageTag(p.po_stage)}</td><td>${team ? esc(TEAM[team]) : '—'}</td>
+      <td>${stageTag(p.po_stage)}${p.po_stage === 'cancelled' && p.cancel_reason ? `<div class="soft" style="font-size:12px;white-space:normal;max-width:220px">${esc(p.cancel_reason)}</div>` : ''}</td><td>${team ? esc(TEAM[team]) : '—'}</td>
       <td class="mono">${esc(p.invoice_number || '—')}</td>
       <td class="mono">${p.tracking_id ? `${esc(p.tracking_id)}<div class="soft" style="font-size:12px">${esc(p.courier_name || '')}</div>` : '—'}</td>
       <td class="soft" style="font-size:12px">${esc(istDateTime(p.stage_at || p.created_at))}</td></tr>`;
   }).join('')
-    : `<tr><td colspan="10"><div class="empty-note"><b>No customer POs${$('#fQ').value ? ' match the search' : state.tab === 'all' ? ' yet' : ' here'}.</b>${can('create') && state.tab === 'all' ? 'Upload one with Upload PO.' : ''}</div></td></tr>`;
+    : `<tr><td colspan="10"><div class="empty-note"><b>No customer POs${filtered() ? ' match the filters' : state.tab === 'all' ? ' yet' : ' here'}.</b>${can('create') && state.tab === 'all' ? 'Upload one with Upload PO.' : ''}</div></td></tr>`;
   renderIcons();
 }
 
@@ -92,8 +148,8 @@ function uploadForm() {
         <span class="help">A buyer missing here is added in Logistics → Destinations.</span></label>
       <label class="fld"><span>PO number</span><input class="input mono" name="po_number" maxlength="100" /></label>
       <label class="fld"><span>PO date</span><input class="input" type="date" name="po_date" value="${esc(new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }))}" /></label>
-      <label class="fld wide"><span>PO file</span><input class="input" type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" />
-        <span class="help">PDF, PNG or JPG, up to 10 MB — the file the buyer emailed.</span></label>
+      <label class="fld wide"><span>PO file</span><input class="input" type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.xls,.csv" />
+        <span class="help">PDF, Excel (XLSX / XLS), CSV, PNG or JPG, up to 10 MB — the file the buyer emailed.</span></label>
       <label class="fld wide"><span>Note for the warehouse (optional)</span><textarea class="input" name="note" rows="2" maxlength="2000"></textarea></label>
     </div></section></form>`;
   $('#dActions').innerHTML = '<button class="btn" type="button" data-act="close">Cancel</button><button class="btn primary" type="button" data-act="create">Upload PO</button>';
@@ -210,7 +266,7 @@ function showPo(d) {
   const p = d.po;
   $('#dTitle').textContent = `PO ${p.po_number}`;
   $('#dSub').textContent = `${p.channel_label}${p.destination_name ? ` · ${p.destination_name}` : ''} · ${day(p.po_date)}`;
-  const docs = d.documents.map((x) => `<li><a href="/api/customer-pos/${p.id}/documents/${x.id}" target="_blank" rel="noopener">${icon(x.document_type === 'tax_invoice' ? 'receipt' : 'file-text')}${esc(x.document_type === 'purchase_order' ? 'PO' : x.document_type === 'tax_invoice' ? 'Tax invoice' : x.document_type)} — ${esc(x.original_filename)}</a> <span class="soft">${esc(x.uploaded_by || '')}, ${esc(istDateTime(x.uploaded_at))}</span></li>`).join('');
+  const docs = d.documents.map((x) => `<li><a href="/api/customer-pos/${p.id}/documents/${x.id}${VIEWABLE.has(x.mime_type) ? '' : '?download=1'}" target="_blank" rel="noopener">${icon(x.document_type === 'tax_invoice' ? 'receipt' : 'file-text')}${esc(x.document_type === 'purchase_order' ? 'PO' : x.document_type === 'tax_invoice' ? 'Tax invoice' : x.document_type)} — ${esc(x.original_filename)}</a> <span class="soft">${esc(x.uploaded_by || '')}, ${esc(istDateTime(x.uploaded_at))}</span></li>`).join('');
   const events = d.events.filter((e) => EVENT[e.event_type]);
   $('#dBody').innerHTML = `
     <section class="dsec">${stepper(p.po_stage)}</section>
@@ -219,15 +275,19 @@ function showPo(d) {
       <dt>Buyer</dt><dd>${esc(p.channel_label)}${p.destination_name ? ` · ${esc(p.destination_name)}` : ''}</dd>
       <dt>PO number</dt><dd class="mono">${esc(p.po_number)}</dd><dt>PO date</dt><dd>${esc(day(p.po_date))}</dd>
       <dt>Stage</dt><dd>${stageTag(p.po_stage)}</dd>
+      ${p.po_stage === 'cancelled' ? `<dt>Cancelled</dt><dd>${esc(p.cancel_reason || '—')}${p.cancelled_by ? ` <span class="soft">— ${esc(p.cancelled_by)}</span>` : ''}</dd>` : ''}
       ${p.invoice_number ? `<dt>Invoice</dt><dd class="mono">${esc(p.invoice_number)}</dd>` : ''}
       ${p.tracking_id ? `<dt>AWB</dt><dd class="mono">${esc(p.tracking_id)} · ${esc(p.courier_name || '')}</dd>` : ''}
       <dt>Uploaded</dt><dd>${esc(p.created_by || '')}, ${esc(istDateTime(p.created_at))}</dd></dl></section>
     <section class="dsec"><h3 class="dsec-title">Files</h3>${docs ? `<ul style="margin:0;padding-left:18px">${docs}</ul>` : '<p class="soft">No files.</p>'}</section>
     <section class="dsec"><h3 class="dsec-title">Products packed</h3>${linesHtml(d)}</section>
     <section class="dsec"><h3 class="dsec-title">Batches</h3>${batchesHtml(d)}</section>
+    ${can('create') && ['packing', 'review', 'invoice', 'awb'].includes(p.po_stage) ? `<section class="dsec"><h3 class="dsec-title">Cancel this PO</h3>
+      <label class="fld"><span>Remarks — why it is cancelled (required)</span><textarea class="input" id="cancelReason" rows="2" maxlength="1000" placeholder="e.g. Buyer cancelled the PO by email on 4 Dec"></textarea></label>
+      <p class="help">Any batches held for it go back to stock. The remarks stay on the PO and show in the list.</p>
+      <button class="btn" type="button" data-act="cancel">${icon('circle-x')}Cancel PO</button></section>` : ''}
     <section class="dsec"><h3 class="dsec-title">History</h3>${events.length ? `<ul style="margin:0;padding-left:18px">${events.map((e) => `<li><b>${esc(EVENT[e.event_type])}</b>${eventText(e) ? ` — ${esc(eventText(e))}` : ''} <span class="soft">${esc(e.actor || '')}, ${esc(istDateTime(e.at))}</span></li>`).join('')}</ul>` : '<p class="soft">Nothing yet.</p>'}</section>`;
-  const cancellable = can('create') && ['packing', 'review', 'invoice', 'awb'].includes(p.po_stage);
-  $('#dActions').innerHTML = `${cancellable ? '<button class="btn" type="button" data-act="cancel">Cancel PO</button>' : ''}<button class="btn" type="button" data-act="close">Close</button>`;
+  $('#dActions').innerHTML = '<button class="btn" type="button" data-act="close">Close</button>';
   openDrawer();
   renderIcons();
 }
@@ -241,7 +301,8 @@ async function openPo(id) {
 async function after(msg) {
   const id = state.open?.po?.id;
   await refreshMeta();
-  await load();
+  fillFilters();
+  await refresh();
   if (id) await openPo(id);
   saved(msg);
 }
@@ -292,8 +353,9 @@ async function act(name) {
       await post('dispatch', { courier_partner_id: f.courier_partner_id.value, tracking_id: f.tracking_id.value.trim() });
       await after('Dispatched. Stock deducted.');
     } else if (name === 'cancel') {
-      const reason = window.prompt('Why is this PO cancelled? Held batches go back to stock.');
-      if (reason === null) { saved(''); return; }
+      const reason = $('#cancelReason').value.trim();
+      if (!reason) { $('#cancelReason').focus(); throw new Error('Write the remarks: why is this PO cancelled?'); }
+      if (!window.confirm(`Cancel PO ${d.po.po_number}? Held batches go back to stock.`)) { saved(''); return; }
       await post('cancel', { reason });
       await after('PO cancelled.');
     }
@@ -316,13 +378,23 @@ async function lineChange(fn, msg) {
     await refreshMeta();
     state.tab = new URLSearchParams(location.search).get('stage') || defaultTab();
     renderTabs();
+    fillFilters();
+    $('#fChannel').addEventListener('change', () => { fillLocations(); refresh().catch((err) => note(err.message)); });
+    for (const id of ['fMonth', 'fDest']) $(`#${id}`).addEventListener('change', () => refresh().catch((err) => note(err.message)));
+    for (const b of $$('#viewSeg [data-view]')) b.addEventListener('click', () => setView(b.dataset.view));
+    const openLoc = (e) => {
+      const tr = e.target.closest('tr[data-ch]'); if (!tr) return;
+      $('#fChannel').value = tr.dataset.ch; fillLocations(tr.dataset.loc); state.tab = 'all'; setView('list');
+    };
+    $('#flowRows').addEventListener('click', openLoc);
+    $('#flowRows').addEventListener('keydown', (e) => { if (e.key === 'Enter') openLoc(e); });
     $('#newPo').hidden = !can('create');
     $('#newPo').addEventListener('click', uploadForm);
     $('#tabs').addEventListener('click', (e) => {
       const b = e.target.closest('[data-tab]'); if (!b) return;
       state.tab = b.dataset.tab; renderTabs(); load().catch((err) => note(err.message));
     });
-    let t; $('#fQ').addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => load().catch((err) => note(err.message)), 250); });
+    let t; $('#fQ').addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => refresh().catch((err) => note(err.message)), 250); });
     const openRow = (e) => { const tr = e.target.closest('tr[data-id]'); if (tr) openPo(Number(tr.dataset.id)).catch((err) => note(err.message)); };
     $('#rows').addEventListener('click', openRow);
     $('#rows').addEventListener('keydown', (e) => { if (e.key === 'Enter') openRow(e); });
