@@ -149,6 +149,34 @@ function typeUrl(type) {
 
 /* ------------------------------------------------------------------ list */
 
+/**
+ * Downloads every order under the current filters (tab, channel, dates, search...) as Excel or CSV, e.g. Website,
+ * Easy Ship for a courier booking. The server caps a file at 5,000 orders and says when it did.
+ */
+async function downloadOrders(format) {
+  $('#exportMenu').open = false;
+  const u = new URLSearchParams(listKey());
+  u.set('format', format);
+  try {
+    const res = await window.fetch(`/api/orders/export?${u}`, { credentials: 'same-origin' });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `Download failed (${res.status}).`);
+    }
+    const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || `orders.${format}`;
+    const rows = Number(res.headers.get('X-Export-Rows') || 0);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.parentNode.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    if (res.headers.get('X-Export-Truncated') === '1') toast(`Downloaded the latest ${count(rows)} orders: narrow the dates for the rest.`, { tone: 'bad', ms: 6000 });
+    else toast(`Downloaded ${count(rows)} ${rows === 1 ? 'order' : 'orders'}.`);
+  } catch (err) { toast(err.message, { tone: 'bad' }); }
+}
+
 /** The list's filters, without paging: the same key means the same result set. */
 const listKey = () => {
   const u = new URLSearchParams();
@@ -2836,6 +2864,7 @@ function bind() {
   $('#iFile').addEventListener('change', (e) => { imp.file = e.target.files[0] || null; imp.done = false; previewImport(); });
   $('#iSubmit').addEventListener('click', () => (imp.done ? closeImport() : commitImport()));
   $('#bulkDispatch').addEventListener('click', openBulk);
+  for (const b of $$('#exportMenu [data-export]')) b.addEventListener('click', () => downloadOrders(b.dataset.export));
   $('#bClose').addEventListener('click', closeBulk);
   $('#bCancel').addEventListener('click', closeBulk);
   $('#bTemplate').addEventListener('click', downloadBulkTemplate);
