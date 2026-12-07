@@ -6542,6 +6542,56 @@ await step('shopify orders: contact and addresses come from the order itself (re
   return 'query asks for email, phone, shipping and billing address, not customer; complete / customer-null / partial address / billing fallback / no phone / no email / nothing all map without error and nulls stay null; GoKwik attributes and referral untouched; an order imported without contact data is filled by a later sync (same order, no new snapshot) and never wiped by one without it';
 });
 
+await step('orders download: CSV and Excel of every order under the filters (Website, Easy Ship), with the ship-to address; Excel cells are text or numbers, never formulas', async () => {
+  const bad = [];
+  const id = (await getPool().query(`SELECT id FROM orders WHERE source_order_id = $1`, [`${SH_PREFIX}0609`])).rows[0]?.id;
+  if (!id) throw new Error('setup: the synced website order is missing');
+  // Its own ship-to (an earlier sync may have recorded Shopify withholding it, a JSON null), and an Amazon one that must lose to it.
+  await getPool().query(`UPDATE orders SET dispatch_type = 'easy_ship', source_payload = source_payload
+    || jsonb_build_object('shopify', source_payload->'shopify' || '{"ship_to": {"name": "Kiran K", "address_1": "12 MG Road", "city": "Pune", "state": "Maharashtra", "postal_code": "411001", "country": "IN", "phone": "+919800000001"}}'::jsonb)
+    || '{"amazon": {"ship_to": {"city": "WRONG"}}}'::jsonb WHERE id = $1`, [id]);
+  const { exportOrders } = await import('../lib/orders.js');
+  const { readXlsx, writeXlsx } = await import('../lib/xlsx.js');
+  const ex = await exportOrders({ channel: 'website', type: 'easy_ship', q: `${SH_PREFIX}0609` });
+  const col = (name) => ex.header.indexOf(name);
+  const row = ex.rows.find((r) => r[col('Briyo order id')] === id);
+  if (ex.rows.length !== 1 || !row) bad.push(`rows ${ex.rows.length}`);
+  else if (row[col('City')] !== 'Pune' || row[col('Customer name')] !== 'Kiran K' || row[col('Channel')] !== 'Website' || row[col('Dispatch type')] !== 'Easy Ship'
+    || row[col('Pincode')] !== '411001' || typeof row[col('Units')] !== 'number') bad.push(`row ${JSON.stringify(row)}`);
+  if ((await exportOrders({ channel: 'website', type: 'warehouse', q: `${SH_PREFIX}0609` })).rows.length) bad.push('dispatch type filter');
+  // Shopify withheld the address (JSON null): the Amazon file's address is used, not an empty row.
+  await getPool().query(`UPDATE orders SET source_payload = jsonb_set(source_payload, '{shopify,ship_to}', 'null'::jsonb) WHERE id = $1`, [id]);
+  const fb = (await exportOrders({ channel: 'website', q: `${SH_PREFIX}0609` })).rows[0];
+  if (fb?.[col('City')] !== 'WRONG') bad.push(`json-null fallback ${fb?.[col('City')]}`);
+  await getPool().query(`UPDATE orders SET source_payload = jsonb_set(source_payload - 'amazon', '{shopify,ship_to}', '{"city": "Pune", "postal_code": "411001"}'::jsonb) WHERE id = $1`, [id]);
+  // The writer: a real zip that the reader reads back; leading zeros and formula-looking text stay text.
+  const back = readXlsx(writeXlsx(['Phone', 'Note', 'N'], [['09876', '=HYPERLINK("x")', 12.5], ['', 'a & <b>', 3]]));
+  if (JSON.stringify(back) !== JSON.stringify([['Phone', 'Note', 'N'], ['09876', '=HYPERLINK("x")', '12.5'], ['', 'a & <b>', '3']])) bad.push(`xlsx round trip ${JSON.stringify(back)}`);
+  // Through the route: both formats, a file name that says what is in it, the row count; logistics.view only.
+  const app = express();
+  app.use((req, _res, next) => { req.session = { caps: ['logistics.view'] }; next(); });
+  app.use('/api/orders', ordersRouterForTest);
+  const server = app.listen(0);
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/api/orders/export?channel=website&type=easy_ship&q=${encodeURIComponent(`${SH_PREFIX}0609`)}`;
+    const x = await fetch(`${base}&format=xlsx`);
+    const xb = Buffer.from(await x.arrayBuffer());
+    const sheet = readXlsx(xb);
+    if (x.status !== 200 || !/spreadsheetml/.test(x.headers.get('content-type')) || !/filename="orders-website-easy-ship-\d{4}-\d{2}-\d{2}\.xlsx"/.test(x.headers.get('content-disposition'))
+      || x.headers.get('x-export-rows') !== '1' || sheet.length !== 2 || sheet[1][col('City')] !== 'Pune') bad.push(`xlsx route ${x.status} ${x.headers.get('content-disposition')}`);
+    const c = await fetch(`${base}&format=csv`);
+    // Read as bytes: text() would drop the BOM that makes Excel read the file as UTF-8.
+    const text = Buffer.from(await c.arrayBuffer()).toString('utf8');
+    if (c.status !== 200 || !/text\/csv/.test(c.headers.get('content-type')) || !/\.csv"/.test(c.headers.get('content-disposition'))
+      || !text.startsWith('﻿"Order number"') || !text.includes('"Pune"') || !text.includes('"Kiran K"')) bad.push(`csv route ${c.status}`);
+  } finally { server.close(); }
+  const js = await fsp.readFile(new URL('../public/orders.js', import.meta.url), 'utf8');
+  const html = await fsp.readFile(new URL('../public/orders.html', import.meta.url), 'utf8');
+  if (!/data-export="xlsx"/.test(html) || !/data-export="csv"/.test(html) || !/\/api\/orders\/export\?\$\{u\}/.test(js) || !/new URLSearchParams\(listKey\(\)\)/.test(js)) bad.push('page button');
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'Website / Easy Ship export has the order with its ship-to city and pincode, customer and units; other dispatch type excluded; Excel reads back (leading zero and formula-looking text kept as text); route serves .xlsx and .csv with a filters-named file and the row count; page Download menu uses the list filters';
+});
+
 await step('shared order-sync runner and HTTP retry (lib/order-sync-runner.js, lib/http-retry.js): windows, checkpoint rule, lifecycle, chains, one at a time, retry policy', async () => {
   const bad = [];
   const R = await import('../lib/order-sync-runner.js');
