@@ -6557,14 +6557,16 @@ await step('orders download: CSV and Excel of every order under the filters (Web
   const row = ex.rows.find((r) => r[col('Briyo order id')] === id);
   if (ex.rows.length !== 1 || !row) bad.push(`rows ${ex.rows.length}`);
   else if (row[col('City')] !== 'Pune' || row[col('Customer name')] !== 'Kiran K' || row[col('Channel')] !== 'Website' || row[col('Dispatch type')] !== 'Easy Ship'
-    || row[col('Pincode')] !== '411001' || row[col('Quantity')] !== 1 || row[col('Line')] !== 1 || !row[col('Product')]) bad.push(`row ${JSON.stringify(row)}`);
+    || row[col('Pincode')] !== '411001' || row[col('Quantity')] !== 1 || row[col('Pack size')] !== 'Single' || row[col('Total units')] !== 1 || row[col('Line')] !== 1 || !row[col('Product')]) bad.push(`row ${JSON.stringify(row)}`);
   // Product-wise: a second line makes a second row with the order repeated; a line at quantity 0 (removed in Shopify) is left out;
   // the file still counts one order.
-  await getPool().query(`INSERT INTO order_items (order_id, source_line_item_id, sku, title, quantity, item_price, promotion_discount)
-    VALUES ($1, 'dbcheck-export-2', 'DBCHECK-EXP-2', 'Export second product', 3, 600, -100), ($1, 'dbcheck-export-0', 'DBCHECK-EXP-0', 'Removed product', 0, 200, NULL)`, [id]);
+  // The second line is a "Pack of 2" listing of the first line's product: the file says so, and Total units counts pieces.
+  await getPool().query(`INSERT INTO order_items (order_id, source_line_item_id, sku, title, quantity, item_price, promotion_discount, sku_id, matched_units_per_listing)
+    SELECT $1, 'dbcheck-export-2', 'DBCHECK-EXP-2', 'Export product — Pack of 2', 3, 600, -100, (SELECT sku_id FROM order_items WHERE order_id = $1 AND sku_id IS NOT NULL LIMIT 1), 2
+    UNION ALL SELECT $1, 'dbcheck-export-0', 'DBCHECK-EXP-0', 'Removed product', 0, 200, NULL, NULL, NULL`, [id]);
   const two = await exportOrders({ channel: 'website', type: 'easy_ship', q: `${SH_PREFIX}0609` });
-  const second = two.rows.find((r) => r[col('SKU')] === 'DBCHECK-EXP-2');
-  if (two.orders !== 1 || two.rows.length !== 2 || !second || second[col('Quantity')] !== 3 || second[col('Line value')] !== 500 || second[col('Line')] !== 2
+  const second = two.rows.find((r) => r[col('Listing name (as sold)')] === 'Export product — Pack of 2');
+  if (two.orders !== 1 || two.rows.length !== 2 || !second || second[col('Quantity')] !== 3 || second[col('Pack size')] !== 'Pack of 2' || second[col('Total units')] !== 6 || second[col('Line value')] !== 500 || second[col('Line')] !== 2
     || second[col('City')] !== 'Pune' || second[col('Customer name')] !== 'Kiran K' || two.rows.some((r) => r[col('SKU')] === 'DBCHECK-EXP-0')) bad.push(`product rows ${JSON.stringify(two.rows.map((r) => [r[col('Line')], r[col('SKU')], r[col('Quantity')], r[col('Line value')]]))}`);
   await getPool().query(`DELETE FROM order_items WHERE order_id = $1 AND source_line_item_id LIKE 'dbcheck-export-%'`, [id]);
   if ((await exportOrders({ channel: 'website', type: 'warehouse', q: `${SH_PREFIX}0609` })).rows.length) bad.push('dispatch type filter');
@@ -6598,7 +6600,7 @@ await step('orders download: CSV and Excel of every order under the filters (Web
   const html = await fsp.readFile(new URL('../public/orders.html', import.meta.url), 'utf8');
   if (!/data-export="xlsx"/.test(html) || !/data-export="csv"/.test(html) || !/\/api\/orders\/export\?\$\{u\}/.test(js) || !/new URLSearchParams\(listKey\(\)\)/.test(js)) bad.push('page button');
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'Website / Easy Ship export is product-wise: one row per line with the order (ship-to city, pincode, customer) repeated, line quantity and value, quantity-0 lines left out, orders counted once; other dispatch type excluded; Excel reads back (leading zero and formula-looking text kept as text); route serves .xlsx and .csv with a filters-named file and the row count; page Download menu uses the list filters';
+  return 'Website / Easy Ship export is product-wise: one row per line with the order (ship-to city, pincode, customer) repeated, line quantity, pack size (Pack of 2) and total units, value, quantity-0 lines left out, orders counted once; other dispatch type excluded; Excel reads back (leading zero and formula-looking text kept as text); route serves .xlsx and .csv with a filters-named file and the row count; page Download menu uses the list filters';
 });
 
 await step('shared order-sync runner and HTTP retry (lib/order-sync-runner.js, lib/http-retry.js): windows, checkpoint rule, lifecycle, chains, one at a time, retry policy', async () => {
