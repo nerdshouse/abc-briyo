@@ -14884,6 +14884,67 @@ await step('order webhook: logs carry field names, the event type, the order id 
   return 'no-contact, unparseable, unmatched (incl. customer/session/address ids and a name as the event) and two database-failure deliveries: field names, event, order id and delivery id only; a database error quoting the cart redacted before the cut; responses as before; failures still stored for replay';
 });
 
+await step('order status follows its parcels: Completed once every shipment is delivered, reopened on RTO, a status set by hand never undone, cancelled orders untouched', async () => {
+  const bad = [];
+  const pool = getPool();
+  const { syncOrderCompletion, AUTO_STATUS_ACTOR } = await import('../lib/orders.js');
+  const dl = (await listCouriers()).find((x) => x.name === 'Delhivery');
+  const mk = async (tag) => {
+    const id = await createOrder({ ...R('amazon'), channel: 'amazon', source_order_id: `${TEST_ORDER}-AC-${tag}`, order_date: NOW(), order_value: '100' }, { actor: ACTOR });
+    await untracked(id);
+    return id;
+  };
+  const statusOf = async (id) => (await getOrder(id)).order_status;
+  const move = async (id, shipmentStatus, extra = {}) => {
+    const sh = (await orderShipments(id))[0];
+    return updateShipment(id, sh.id, { shipment_status: shipmentStatus, ...extra }, { actor: ACTOR, version: sh.version });
+  };
+  const events = async (id) => (await pool.query(`SELECT event_type, actor, metadata FROM order_events WHERE order_id = $1 AND event_type LIKE 'order_%automatically' ORDER BY id`, [id])).rows;
+  // Marked delivered from the drawer: completed in the same save, logged with from → to, version bumped.
+  const a = await mk('A');
+  await move(a, 'dispatched', { courier_partner_id: dl.id, tracking_id: `${TS}-AC-AWB-A` });
+  if (await statusOf(a) !== 'new') bad.push('completed before delivery');
+  const v0 = (await getOrder(a)).version;
+  await move(a, 'delivered');
+  const ea = await events(a);
+  if (await statusOf(a) !== 'completed' || (await getOrder(a)).version !== v0 + 1 || ea.length !== 1 || ea[0].event_type !== 'order_completed_automatically'
+    || ea[0].actor !== AUTO_STATUS_ACTOR || ea[0].metadata.changes.order_status.from !== 'new') bad.push(`delivered → completed ${JSON.stringify(ea)}`);
+  // Delivered → RTO: reopened to the status it had before (new); delivered again → completed again.
+  await move(a, 'rto');
+  if (await statusOf(a) !== 'new' || (await events(a)).at(-1)?.event_type !== 'order_reopened_automatically') bad.push('RTO did not reopen');
+  await move(a, 'delivered');
+  if (await statusOf(a) !== 'completed') bad.push('delivered again');
+  // A person's status is never undone: confirmed by hand after completion, then RTO → stays confirmed.
+  const b = await mk('B');
+  await move(b, 'dispatched', { courier_partner_id: dl.id, tracking_id: `${TS}-AC-AWB-B` });
+  await updateOrder(b, { order_status: 'confirmed' }, { actor: ACTOR, version: (await getOrder(b)).version });
+  await move(b, 'delivered');
+  if (await statusOf(b) !== 'completed' || (await events(b))[0]?.metadata.changes.order_status.from !== 'confirmed') bad.push('confirmed → completed');
+  await updateOrder(b, { order_status: 'confirmed' }, { actor: ACTOR, version: (await getOrder(b)).version });
+  await move(b, 'rto');
+  if (await statusOf(b) !== 'confirmed') bad.push("a person's status was undone");
+  // Two parcels: completed only when both are delivered (a second shipment added and still packed).
+  const c = await mk('C');
+  await move(c, 'dispatched', { courier_partner_id: dl.id, tracking_id: `${TS}-AC-AWB-C` });
+  await createShipment({ ...R('amazon'), channel: 'amazon', source_order_id: `${TEST_ORDER}-AC-C`, courier_partner_id: dl.id, tracking_id: `${TS}-AC-AWB-C2`, shipment_status: 'packed' }, { actor: ACTOR, addToExisting: true });
+  await move(c, 'delivered');
+  if (await statusOf(c) !== 'new') bad.push('completed with a parcel still packed');
+  // Cancelled orders and orders with no live parcel are untouched by the sweep; a second sweep changes nothing.
+  const d = await mk('D');
+  await pool.query(`UPDATE order_shipments SET shipment_status = 'delivered' WHERE order_id = $1`, [d]);
+  await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE id = $1`, [d]);
+  const e = await mk('E');
+  await pool.query(`UPDATE order_shipments SET shipment_status = 'cancelled' WHERE order_id = $1`, [e]);
+  // A parcel delivered by a path that does not go through the drawer (a sync): the sweep completes it.
+  const f = await mk('F');
+  await pool.query(`UPDATE order_shipments SET shipment_status = 'delivered' WHERE order_id = $1`, [f]);
+  const sweep = await syncOrderCompletion({ orderIds: [a, b, c, d, e, f] });
+  const again = await syncOrderCompletion({ orderIds: [a, b, c, d, e, f] });
+  if (await statusOf(d) !== 'cancelled' || await statusOf(e) !== 'new' || await statusOf(f) !== 'completed' || sweep.completed !== 1 || again.completed !== 0 || again.reopened !== 0) bad.push(`sweep ${JSON.stringify([sweep, again, await statusOf(d), await statusOf(e), await statusOf(f)])}`);
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'delivered → completed in the same save (logged new → completed, version bumped); RTO → back to new, delivered again → completed; a hand-set status survives an RTO; two parcels wait for both; cancelled and parcel-less orders untouched; a synced delivery is completed by the sweep; a second sweep changes nothing';
+});
+
 await step('affiliates admin cleanup', async () => {
   let n = 0;
   for (const actor of [...Object.values(AFN), 'HR admin', 'db-check-overview-commerce', 'db-check-commissions']) {
