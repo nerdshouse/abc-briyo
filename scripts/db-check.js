@@ -4029,10 +4029,13 @@ await step('units per listing: mixed shipment (×1, ×2, unmapped) — units add
   if (await ledgerSum(INV.up) !== before || (await orderShipments(order))[0].shipment_status !== 'packed') throw new Error('changed');
   return '2 × 1 + 2 × 2 = 6 units of one master; the unmapped line keeps the shipment "unmapped"; reservation and dispatch refused, nothing changed';
 });
-await step('units per listing: changing it is refused while stock is reserved for its orders, then allowed and audited', async () => {
-  // The dispatched shipment (UP-1) blocks PACK2: its stock has left.
-  const pack2 = (await upMap(`${TS}-UP-PACK2`)).id;
-  await expectErr('dispatched', () => updateMappingUnits(pack2, 4, { actor: ACTOR }), (e) => e.status === 409);
+await step('units per listing: changing it is refused while stock is held for its orders, then allowed and audited; dispatched lines keep the units they left with', async () => {
+  // The dispatched shipment (UP-1) no longer blocks PACK2: its lines keep the units they left with, and only orders
+  // not dispatched yet take the new value.
+  const p2 = await upMap(`${TS}-UP-PACK2`);
+  const r2 = await updateMappingUnits(p2.id, 4, { actor: ACTOR });
+  const kept2 = (await getPool().query(`SELECT dispatched_units_per_listing d FROM order_items WHERE lower(sku) = lower($1) AND dispatched_units_per_listing IS NOT NULL`, [`${TS}-UP-PACK2`])).rows;
+  if (!r2.changed || r2.kept_lines < 1 || kept2.length !== r2.kept_lines || kept2.some((k) => k.d !== p2.units_per_listing)) throw new Error(`after dispatch ${JSON.stringify([r2, kept2, p2.units_per_listing])}`);
   // A reservation blocks PACK3 until it is released.
   await lineOn('amazon', 'UP-4', `${TS}-UP-PACK3`, 1);
   const sid = await upShip('amazon', 'UP-4', 'AWB-UP-4');
@@ -4045,9 +4048,9 @@ await step('units per listing: changing it is refused while stock is reserved fo
   if (!r.changed || (await upMap(`${TS}-UP-PACK3`)).units_per_listing !== 6) throw new Error(JSON.stringify(r));
   const same = await updateMappingUnits(free.id, 6, { actor: ACTOR });
   if (same.changed) throw new Error('same value counted as a change');
-  const a = (await getPool().query(`SELECT metadata FROM inventory_audit WHERE action = 'platform_sku_units_changed' AND sku_id = $1`, [INV.up])).rows;
+  const a = (await getPool().query(`SELECT metadata FROM inventory_audit WHERE action = 'platform_sku_units_changed' AND sku_id = $1 AND metadata->>'platform_sku' = $2`, [INV.up, `${TS}-UP-PACK3`])).rows;
   if (a.length !== 1 || a[0].metadata.from !== 3 || a[0].metadata.to !== 6) throw new Error(JSON.stringify(a));
-  return 'refused after dispatch and while reserved; released → 3 → 6, the shipment now needs 6, audited once; same value is a no-op';
+  return 'after dispatch: changed, the dispatched lines keep the units they left with; refused while reserved; released → 3 → 6, the shipment now needs 6, audited once; same value is a no-op';
 });
 // ---- stock cutover: orders before it are historical and never touch stock ----------
 const CUT_AT = '2026-01-15T00:00:00+05:30';
@@ -13536,6 +13539,27 @@ await step('units per listing through the Inventory API and page: create (defaul
   if (locked.status !== 409) bad.push(`edit while reserved: ${locked.status}`);
   if ((await pool.query('SELECT quantity FROM order_items WHERE order_id = $1', [order])).rows[0].quantity !== 3) bad.push('order quantity changed');
   await releaseShipmentStock(sid, { actor: ACTOR });
+  // After a dispatch the units can change: the dispatched order keeps the 3 per listing it left with (9 units, as
+  // deducted), orders not dispatched yet take the new value, and a change is refused (naming the order) while stock is
+  // held for one that is not dispatched.
+  await reserveShipmentStock(sid, [{ batch_id: b, quantity: 9 }], { actor: ACTOR });
+  const shU = (await orderShipments(order))[0];
+  await updateShipment(order, shU.id, { shipment_status: 'dispatched' }, { actor: ACTOR, version: shU.version });
+  const outU = (await pool.query(`SELECT sum(quantity)::int q FROM inventory_movements WHERE shipment_id = $1 AND movement_type = 'shipment_dispatched'`, [sid])).rows[0].q;
+  const after = await internal('adm', 'PATCH', `/api/inventory/platform-skus/${m[`${TS}-UIU-2`].id}`, { units_per_listing: '4' });
+  if (after.status !== 200 || after.body.kept_lines !== 1 || (await shown())[`${TS}-UIU-2`].units_per_listing !== 4) bad.push(`edit after dispatch ${after.status} ${JSON.stringify(after.body)}`);
+  const pinned = (await pool.query('SELECT dispatched_units_per_listing d FROM order_items WHERE order_id = $1', [order])).rows[0].d;
+  const outU2 = (await pool.query(`SELECT sum(quantity)::int q FROM inventory_movements WHERE shipment_id = $1 AND movement_type = 'shipment_dispatched'`, [sid])).rows[0].q;
+  if (pinned !== 3 || outU !== -9 || outU2 !== -9 || (await shipmentStock(sid)).lines[0]?.required !== 9) bad.push(`dispatched order recounted: kept ${pinned}, deducted ${outU} → ${outU2}`);
+  const order2 = await lineOn('amazon', 'UIU-2', `${TS}-UIU-2`, 2);
+  const sid2 = (await createShipment({ ...R('amazon'), channel: 'amazon', source_order_id: `${TEST_ORDER}-UIU-2`, courier_partner_id: dl.id, tracking_id: 'AWB-UIU-2', shipment_status: 'packed' }, { actor: ACTOR, addToExisting: true })).shipmentId;
+  if ((await shipmentStock(sid2)).lines[0]?.required !== 8) bad.push('a new order should take the new 4 per listing (2 × 4 = 8)');
+  if ((await pool.query('SELECT dispatched_units_per_listing d FROM order_items WHERE order_id = $1', [order2])).rows[0].d !== null) bad.push('a new order was pinned');
+  await reserveShipmentStock(sid2, [{ batch_id: b, quantity: 8 }], { actor: ACTOR });
+  const heldU = await internal('adm', 'PATCH', `/api/inventory/platform-skus/${m[`${TS}-UIU-2`].id}`, { units_per_listing: '5' });
+  if (heldU.status !== 409 || !String(heldU.body.error || '').includes(`${TEST_ORDER}-UIU-2`)) bad.push(`edit while held ${heldU.status} ${heldU.body.error}`);
+  await releaseShipmentStock(sid2, { actor: ACTOR });
+  if (!(await fsp.readFile(new URL('../public/inventory.js', import.meta.url), 'utf8')).includes('Orders already dispatched keep the units they left with.')) bad.push('page note on dispatched orders');
   // Audited; no member without Inventory access can create or edit; nothing was mapped automatically.
   const audits = (await pool.query(`SELECT action FROM inventory_audit WHERE sku_id = $1 AND action IN ('platform_skus_added', 'platform_sku_units_changed')`, [sku])).rows.map((r) => r.action);
   if (audits.filter((a) => a === 'platform_skus_added').length !== 3 || !audits.includes('platform_sku_units_changed')) bad.push(`audit ${audits.join(',')}`);
@@ -13548,7 +13572,7 @@ await step('units per listing through the Inventory API and page: create (defaul
   for (const t of ['Units per listing', 'How many inventory units are represented by one platform listing.', 'Units/listing: ', "openForm('units'", 'units_per_listing']) if (!page.includes(t)) bad.push(`page missing ${t}`);
   if (/window\.prompt\(`Units per listing/.test(page)) bad.push('still a prompt');
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'API: omitted → 1, 2, 10 stored; 0 / −1 / 1.5 / empty refused (400); shown on the master; edited 2 → 3; 0 refused; locked (409) while reserved; 3 ordered × 3 = 9 inventory units, order line still 3; audited; non-Inventory member 403; only the 3 asked-for mappings exist; page has the field, helper, "Units/listing" label and an edit form';
+  return 'API: omitted → 1, 2, 10 stored; 0 / −1 / 1.5 / empty refused (400); shown on the master; edited 2 → 3; 0 refused; locked (409, naming the order) while held; after a dispatch it changes, the dispatched order keeps the 3 it left with (9 deducted) and a new order takes the new 4; 3 ordered × 3 = 9 inventory units, order line still 3; audited; non-Inventory member 403; only the 3 asked-for mappings exist; page has the field, helper, "Units/listing" label and an edit form';
 });
 
 await step('affiliate commissions: one per attribution, rate and base fixed at creation (net subtotal excl. recorded tax: ₹215 − ₹41.64 = ₹173.36 × 12.5% = ₹21.67), idempotent, currency kept, cancelled / missing record / no rate handled, status changes audited, money gated', async () => {

@@ -654,7 +654,7 @@ function openForm(kind, ctx = {}) {
         <label class="fld"><span>Units per listing</span><input class="input" name="units_per_listing" type="number" min="1" step="1" value="${esc(ctx.current)}" inputmode="numeric" required />
           <span class="help">How many inventory units are represented by one platform listing. Example: an order for 3 with 2 units per listing needs 6 inventory units. The order's own quantity is not changed.</span></label>
       </div>
-      <p class="soft" style="margin:10px 0 0">Not allowed while orders using this SKU have stock reserved or dispatched.</p></section>`;
+      <p class="soft" style="margin:10px 0 0">Applies to orders not dispatched yet. Orders already dispatched keep the units they left with. Not allowed while an order using this SKU has stock held but not dispatched.</p></section>`;
   } else if (kind === 'dup-map') {
     const d = ctx.dup;
     title = 'SKU already mapped';
@@ -1105,8 +1105,9 @@ async function submitForm(e) {
       }
       openAfter = req.skuId;
     } else if (kind === 'units') {
-      await api(`/api/inventory/platform-skus/${ctx.mappingId}`, { method: 'PATCH', body: JSON.stringify({ units_per_listing: String(v.units_per_listing ?? '').trim() }) });
-      state.notice = `Units per listing for ${ctx.code} saved.`;
+      const saved = await api(`/api/inventory/platform-skus/${ctx.mappingId}`, { method: 'PATCH', body: JSON.stringify({ units_per_listing: String(v.units_per_listing ?? '').trim() }) });
+      const kept = Number(saved?.kept_lines || saved?.mapping?.kept_lines || 0);
+      state.notice = `Units per listing for ${ctx.code} saved.${kept ? ` ${kept} already-dispatched order line${kept === 1 ? '' : 's'} keep the units they left with.` : ''}`;
       openAfter = state.detail.sku.id;
     } else if (kind === 'dup-map') {
       const reason = String(v.duplicate_reason || '').trim();
