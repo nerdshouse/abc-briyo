@@ -13748,9 +13748,61 @@ await step('affiliate commissions: one per attribution, rate and base fixed at c
   const oNeg = await order('NEG', { value: '10.00', sub: '10.00', tax: '12.00' });
   await attribute(oNeg, 'CM-CMAXQT');
   if ((await commissionsOf(oNeg)).length) bad.push('commission on a negative base');
+  // Automatic reversal on cancelled orders: pending and approved commissions are reversed (with the reason and the
+  // automatic actor, a commission event and an activity entry); paid ones and ones in a payout waiting for the bank are
+  // left; an order that is not cancelled is untouched; a second run changes nothing.
+  {
+    const { reverseCommissionsOnCancelledOrders, AUTO_REVERSAL_ACTOR } = await import('../lib/affiliate-commissions.js');
+    const { updateOrder } = await import('../lib/orders.js');
+    const PO = await import('../lib/affiliate-payouts.js');
+    const statusOf = async (orderId) => (await commissionsOf(orderId))[0]?.status;
+    // Cancelled in Briyo OS through the order edit: reversed straight away (the edit runs it for that order).
+    const oEdit = await order('AREDIT', { value: '120.00' });
+    await attribute(oEdit, 'CM-CMAXQT');
+    const vEdit = (await pool.query('SELECT version FROM orders WHERE id = $1', [oEdit])).rows[0].version;
+    await updateOrder(oEdit, { order_status: 'cancelled' }, { actor: ACT, version: vEdit });
+    const ce = (await commissionsOf(oEdit))[0];
+    if (ce?.status !== 'reversed' || ce.updated_by !== AUTO_REVERSAL_ACTOR || !/^Order cancelled in Briyo OS; reversed automatically$/.test(ce.status_reason || '')) bad.push(`edit cancel ${JSON.stringify(ce && [ce.status, ce.updated_by, ce.status_reason])}`);
+    const evE = (await pool.query('SELECT from_status, to_status, actor FROM affiliate_commission_events WHERE commission_id = $1 ORDER BY id', [ce?.id])).rows.map((r) => `${r.from_status}>${r.to_status}:${r.actor}`).join(',');
+    if (evE !== `null>pending:${ACT},pending>reversed:${AUTO_REVERSAL_ACTOR}`) bad.push(`edit cancel history ${evE}`);
+    // Cancelled in Shopify (the latest financial record), approved: reversed by the run.
+    const oShop = await order('ARSHOP', { value: '150.00' });
+    await attribute(oShop, 'CM-CMAXQT');
+    const cs = (await commissionsOf(oShop))[0];
+    await setCommissionStatus('CMAXQT', Number(cs.id), { status: 'approved', actor: ACT });
+    gid += 1;
+    await pool.query(`INSERT INTO order_financial_snapshots (order_id, shopify_order_gid, sequence, content_hash, shop_currency, presentment_currency, taxes_included,
+        financial_status, cancelled_at, current_subtotal, current_total_tax, current_shipping, current_total_discounts, current_total_price, total_price, total_refunded, total_refunded_shipping, money)
+      VALUES ($1, $2, 2, $3, 'INR', 'INR', true, 'VOIDED', now(), 0, 0, 0, 0, 0, 150, 0, 0, '{}')`, [oShop, `gid://shopify/Order/${gid}`, crypto.createHash('sha256').update('cm-arshop-2').digest('hex')]);
+    // Not cancelled: untouched. Paid on a cancelled order (#CM2809, paid above): left for finance.
+    const oKeep = await order('ARKEEP', { value: '90.00' });
+    await attribute(oKeep, 'CM-CMAXQT');
+    await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE id = $1`, [o1]);
+    // In a payout still waiting for the bank: held until the payout fails, then reversed by the next run.
+    const oHold = await order('ARHOLD', { value: '200.00' });
+    await attribute(oHold, 'CM-CMAXQT');
+    const ch = (await commissionsOf(oHold))[0];
+    await setCommissionStatus('CMAXQT', Number(ch.id), { status: 'approved', actor: ACT });
+    const { ref: holdBatch } = await PO.createPayoutBatch({ only: ['CMAXQT'], actor: ACT });
+    const holdPayout = (await PO.getPayoutBatch(holdBatch)).payouts[0].ref;
+    await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE id = $1`, [oHold]);
+    const run1 = await reverseCommissionsOnCancelledOrders({ orderIds: [oShop, oKeep, o1, oHold] });
+    const csAfter = (await commissionsOf(oShop))[0];
+    if (csAfter.status !== 'reversed' || csAfter.status_reason !== 'Order cancelled in Shopify; reversed automatically' || csAfter.commission_amount !== cs.commission_amount) bad.push(`shopify cancel ${JSON.stringify([csAfter.status, csAfter.status_reason])}`);
+    if (await statusOf(oKeep) !== 'pending') bad.push('a commission on an order that is not cancelled was reversed');
+    if (await statusOf(o1) !== 'paid') bad.push('a paid commission was reversed automatically');
+    if (await statusOf(oHold) !== 'approved' || run1.reversed !== 1 || run1.held.length !== 1 || run1.held[0].payout !== holdPayout) bad.push(`held in payout ${JSON.stringify(run1)}`);
+    await PO.markPayoutFailed(holdPayout, { reason: 'DBCHECK bank rejected', actor: ACT });
+    const run2 = await reverseCommissionsOnCancelledOrders({ orderIds: [oShop, oKeep, o1, oHold] });
+    const run3 = await reverseCommissionsOnCancelledOrders({ orderIds: [oShop, oKeep, o1, oHold] });
+    if (await statusOf(oHold) !== 'reversed' || run2.reversed !== 1 || run3.reversed !== 0 || run3.checked !== 0) bad.push(`after the payout failed ${JSON.stringify([run2, run3])}`);
+    if (!(await pool.query(`SELECT 1 FROM affiliate_events WHERE affiliate_id = $1 AND action = 'commission_reversed' AND actor = $2 AND metadata->>'automatic' = 'true'`, [A, AUTO_REVERSAL_ACTOR])).rows.length) bad.push('automatic reversal not in the activity log');
+    // The page explains a professional waiting for verification without claiming the workflow is missing.
+    if (afPage.includes('verification workflow is not built yet') || !afPage.includes('Review the application under Professional verification below')) bad.push('verification message');
+  }
   await purgeTestOrders(P); await purgeTestAffiliates(ACT);
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'base = subtotal ₹215.00 − recorded tax ₹41.64 = ₹173.36 (shipping ₹58 and tax excluded) × 12.5% → one ₹21.67 commission (rate 1250 kept after a new 10% rate; amounts and history immutable); negative base → none; USD kept as USD ₹→$2.50; no record / no rate / voided → none, logged; retried by the backfill only when skipped-and-logged (pre-ledger #2809-like never); cancelled order flagged, not earned, reversed with a reason; pending→approved→paid audited, illegal moves 409; admin/finance see money, viewer gets no money fields and cannot move statuses; activity shows no amounts';
+  return 'base = subtotal ₹215.00 − recorded tax ₹41.64 = ₹173.36 (shipping ₹58 and tax excluded) × 12.5% → one ₹21.67 commission (rate 1250 kept after a new 10% rate; amounts and history immutable); negative base → none; USD kept as USD ₹→$2.50; no record / no rate / voided → none, logged; retried by the backfill only when skipped-and-logged (pre-ledger #2809-like never); cancelled order flagged, not earned, reversed with a reason; cancelled later → pending/approved reversed automatically (order edit, Shopify void), paid and in-payout ones left (the latter reversed once its payout fails), idempotent; pending→approved→paid audited, illegal moves 409; admin/finance see money, viewer gets no money fields and cannot move statuses; activity shows no amounts';
 });
 
 await step('affiliate coupons: a real Shopify discount code per affiliate (all customers, all products, % fixed), Shopify first then the record (undone if the record fails), codes credit their affiliate, paused in Shopify while the affiliate is suspended, disabled for good with a reason, scope errors reported', async () => {
