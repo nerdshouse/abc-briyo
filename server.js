@@ -36,6 +36,7 @@ import { clickHost, ensureAffiliateReferralSchema, clickHostName } from './lib/a
 import { router as hrRouter } from './lib/hr-routes.js';
 import { router as affiliateRouter } from './lib/affiliate-routes.js';
 import { ensureAffiliateSchema } from './lib/affiliates.js';
+import { startAffiliateAutoReversal } from './lib/affiliate-commissions.js';
 import { ensureAffiliateVerificationSchema } from './lib/affiliate-verification.js';
 import { ensureHrSchema, retryPendingRemovals } from './lib/hr.js';
 import { router as ticketsRouter } from './lib/tickets-routes.js';
@@ -1395,4 +1396,5 @@ app.listen(port, async () => {
   if (!MOCK) startShopifyWebhookSweep();
   if (!MOCK) startStockAlerts();
   if (!MOCK) startFlipkartSync();
+  if (!MOCK) startAffiliateAutoReversal();
 });

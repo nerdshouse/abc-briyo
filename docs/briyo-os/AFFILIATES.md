@@ -8,7 +8,7 @@ The affiliate / referral module manages partners such as nutritionists, doctors,
 
 **Phase 1E** adds referral links, click tracking and order attribution: who gets credit for an order.
 
-**Phase 2A** adds the commission ledger (`lib/affiliate-commissions.js`): one commission per attribution, its rate and base fixed when it is created; pending → approved → paid, or reversed with a reason.
+**Phase 2A** adds the commission ledger (`lib/affiliate-commissions.js`): one commission per attribution, its rate and base fixed when it is created; pending → approved → paid, or reversed with a reason (automatically when the order is cancelled; see [Automatic reversal](#automatic-reversal-on-cancelled-orders)).
 
 **Phase 2B** adds affiliate **coupon codes** (real Shopify discount codes that credit their affiliate), **payout batches** (approved commissions paid through the bank, with a bank file and the UTR recorded) and **TDS** (Section 194H by default). See [Coupon codes](#coupon-codes-phase-2b) and [Payouts and TDS](#payouts-and-tds-phase-2b).
 
@@ -339,6 +339,14 @@ Commissions become `paid` **only** through a payout; the manual "Mark paid" is g
 **Database rules:** a payout's amounts and payee never change, only `pending → paid | failed | cancelled`; a payout item only ever stops being live; nothing is deleted (test purges excepted).
 
 **RBAC:** everything under `/api/affiliates/payouts` and the page need `affiliate.payouts` (finance role, admins). Events: `payout_created`, `payout_paid`, `payout_failed`, `payout_cancelled`, `payout_batch_created`, `payout_batch_cancelled`, `payout_bank_file_downloaded`, `payout_details_updated`, `tds_settings_changed`.
+
+## Automatic reversal on cancelled orders
+
+A commission whose order is cancelled after the commission was created is reversed automatically (`reverseCommissionsOnCancelledOrders` in `lib/affiliate-commissions.js`). "Cancelled" is read exactly as the affiliate page and the report read it: the order is cancelled in Briyo OS, or its latest Shopify financial record is cancelled or voided.
+
+- **Which:** only `pending` and `approved` commissions. A `paid` commission is left for finance (the money has gone; recovery is not automated) and stays reported as "on cancelled orders". A commission in a payout still waiting for the bank is held; once that payout is marked failed or its batch cancelled, the next run reverses it (if the payout is paid, the commission is paid and left for finance).
+- **How it is recorded:** the same as a person's reversal: status `reversed`, the reason "Order cancelled in Briyo OS; reversed automatically" or "Order cancelled in Shopify; reversed automatically", a commission event and a `commission_reversed` activity entry (with `automatic: true`), all by **Briyo OS (automatic)**. Amounts are kept; a reversal is final.
+- **When:** after every Shopify order sync that writes (webhook, poll and button runs), right after an order is cancelled from the Orders page (`updateOrder`), and hourly for any other path (`startAffiliateAutoReversal`; first run two minutes after start). `AFFILIATE_AUTO_REVERSAL_ENABLED=false` turns the hourly run off. A failure never fails the sync or the order edit; the next run catches up.
 
 ## Not implemented yet (by design)
 

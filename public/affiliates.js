@@ -215,7 +215,7 @@ function renderDetail() {
   const kv = (label, value) => `<div class="hr-kv"><span>${esc(label)}</span><span>${value}</span></div>`;
   const by = (at, who) => (at ? `${esc(istDateTime(at))}${who ? ` <span class="soft">· ${esc(who)}</span>` : ''}` : '<span class="soft">—</span>');
   const verify = a.requires_verification
-    ? (a.status === 'pending_verification' ? 'Required — the verification workflow is not built yet, so this partner stays pending.' : 'Required for this category')
+    ? (a.status === 'pending_verification' ? 'Required — waiting for verification. Review the application under Professional verification below; approval lets you activate this partner.' : 'Required for this category')
     : 'Not required for this category';
   const rateState = { current: '<span class="mini-tag">Current</span>', scheduled: '<span class="mini-tag">Scheduled</span>', past: '' };
   $('#view').innerHTML = `
