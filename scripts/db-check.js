@@ -9110,7 +9110,13 @@ await step('shopify orders: Shiprocket fulfilments (briyosupplements.shiprocket.
   await sync();
   const s21b = (await ships(9321));
   if (s21b.length !== 1 || s21b[0].shipment_status !== 'delivered' || (await getOrder(await oid(9321))).order_status !== 'completed') bad.push(`9321 delivered ${s21b.map((x) => x.shipment_status)}`);
-  if (await ledgerSum(B) - led0 !== -3) bad.push(`ledger ${await ledgerSum(B) - led0}`);
+  // India Post booked through Shiprocket ("India Post-Business Parcel Prepaid_") → India Post, in transit, stock deducted.
+  store.push(order(9323, 'IN_TRANSIT', [{ sku: `${TS}-SRK-B`, qty: 1 }], 'India Post-Business Parcel Prepaid_'));
+  await sync();
+  const s23 = (await ships(9323))[0];
+  const indiaPost = (await listCouriers()).find((c) => c.name === 'India Post');
+  if (s23?.courier_partner_id !== indiaPost?.id || s23?.shipment_status !== 'in_transit' || await moved(s23.id) !== 1) bad.push(`india post ${JSON.stringify([s23?.courier_partner_id, s23?.shipment_status])}`);
+  if (await ledgerSum(B) - led0 !== -4) bad.push(`ledger ${await ledgerSum(B) - led0}`);
   // The page names Shiprocket on the parcel and in the dispatch note; bulk dispatch refuses a Shiprocket order.
   const page = await fsp.readFile(new URL('../public/orders.js', import.meta.url), 'utf8');
   if (!page.includes("shiprocket: 'Shiprocket'") || !page.includes('Booked in Shiprocket or Delta Velocity?')) bad.push('page wording');
@@ -9119,7 +9125,7 @@ await step('shopify orders: Shiprocket fulfilments (briyosupplements.shiprocket.
   const row = JSON.stringify(pv);
   if (!/Shiprocket already carries this order/.test(row)) bad.push(`bulk dispatch ${row.slice(0, 300)}`);
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'Shiprocket-only order → new Shiprocket shipment, courier Blue Dart from "Blue Dart Surface", FEFO reserved and 2 deducted; typed + dispatched same AWB → linked, deducted once; delivered → order completed; re-sync idempotent; page names Shiprocket; bulk dispatch refuses it';
+  return 'Shiprocket-only order → new Shiprocket shipment, courier Blue Dart from "Blue Dart Surface", FEFO reserved and 2 deducted; typed + dispatched same AWB → linked, deducted once; "India Post-Business Parcel Prepaid_" → India Post; delivered → order completed; re-sync idempotent; page names Shiprocket; bulk dispatch refuses it';
 });
 
 await step('shopify orders: a Delta Velocity parcel whose first update is attempted delivery has left — with stock it moves to In transit (FEFO reserved and deducted) and still shows delivery attempted; short of stock it stays Packed for checking', async () => {
