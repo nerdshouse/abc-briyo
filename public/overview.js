@@ -34,13 +34,14 @@ const DEPTS = {
   shopify: { label: 'Shopify', icon: 'shopping-bag', href: '/orders?channel=website' },
   affiliate: { label: 'Affiliates', icon: 'link-2', href: '/affiliates' },
   shipments: { label: 'Shipments', icon: 'package', href: '/orders' },
+  pickups: { label: 'Pickups today', icon: 'truck', href: '/orders?view=pickup_waiting' },
 };
 // Reading order. Pairs share a row on wide screens; a lone module takes the row.
 // Reading order, in groups. Pairs share a row on wide screens; a lone module takes the row.
 const GROUPS = [
   { rows: [['marketing']] },
   { title: 'Commerce', rows: [['shopify', 'affiliate']] },
-  { title: 'Operations', rows: [['shipments', 'inventory'], ['logistics', 'support']] },
+  { title: 'Operations', rows: [['pickups'], ['shipments', 'inventory'], ['logistics', 'support']] },
   { rows: [['hr'], ['team']] },
 ];
 const ROWS = GROUPS.flatMap((g) => g.rows);
@@ -321,6 +322,17 @@ const BODIES = {
       ${group('Exceptions', `${signal('Delivery failed', b.delivery_failed, { tone: 'critical' })}${signal('RTO', b.rto, { tone: 'critical' })}`)}
       <p class="ox-quiet ox-ship-foot">Cancelled parcels ${n(b.cancelled)} · On cancelled orders ${n(s.on_cancelled_orders)} — not in active parcels.</p>`;
   },
+
+  // Courier pickups: scheduled = picked up + waiting + delayed; delayed (booked over 24 h ago) is the one to chase.
+  pickups: (s) => `
+    <div class="ox-stats c4">
+      ${stat('Scheduled today', n(s.scheduled_today), { note: 'Booked parcels due for pickup', cls: 'hero' })}
+      ${stat('Picked up today', n(s.picked_up_today), { href: '/orders?view=picked_up_today' })}
+      ${stat('Waiting for pickup', n(s.waiting), { href: '/orders?view=pickup_waiting', note: 'Booked in the last 24 hours' })}
+      ${stat('Delayed', n(s.delayed), { href: '/orders?view=pickup_delayed', note: 'Booked over 24 hours ago', tone: s.delayed ? 'warning' : '' })}
+    </div>
+    ${(s.by_courier || []).length ? group('Not picked up yet, by courier', `<div class="ox-kv c3">${s.by_courier.map((c) =>
+    `<div><span class="ox-k">${esc(c.courier)}</span><span class="ox-v num">${n(c.waiting + c.delayed)}${c.delayed ? ` <span class="ox-quiet">(${n(c.delayed)} delayed)</span>` : ''}</span></div>`).join('')}</div>`) : ''}`,
 
   // Flow first (where orders are), then the two exceptions that need a person.
   logistics: (s) => `
