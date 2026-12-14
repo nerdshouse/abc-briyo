@@ -691,13 +691,14 @@ function renderDrawer() {
   renderIcons();
 }
 
-/** What a person must do about a Delta Velocity parcel (lib/courier-check.js decides; the API sends courier_check). */
+/** What a person must do about a Delta Velocity or Shiprocket parcel (lib/courier-check.js decides; the API sends courier_check). */
 const COURIER_CHECK = {
   left_not_dispatched: 'The courier has this parcel, but its stock has not left here yet: it could not be reserved automatically (an unmapped product, not enough stock, or no products on the order). Fix that and confirm the batches below, then set the shipment status to match.',
-  delivery_attempted: 'Delivery was attempted and not completed. Follow up with the customer or Delta Velocity; the status is not changed for you.',
-  booking_cancelled: 'Delta Velocity cancelled this booking. Check whether the parcel was rebooked or is not going.',
+  delivery_attempted: 'Delivery was attempted and not completed. Follow up with the customer or the courier; the status is not changed for you.',
+  booking_cancelled: 'This booking was cancelled in Delta Velocity or Shiprocket. Check whether the parcel was rebooked or is not going.',
 };
-/** The banner on a shipment mirrored from Shopify: Buy with Amazon (Amazon's stock) or Delta Velocity (ours). */
+/** The banner on a shipment mirrored from Shopify: Buy with Amazon (Amazon's stock), or Delta Velocity / Shiprocket (ours). */
+const AGGREGATOR_NAME = { deltavelocity: 'Delta Velocity', shiprocket: 'Shiprocket' };
 function externalBanner(ship) {
   if (!ship.external_fulfillment_id) return '';
   const state = ship.external_carrier ? ` (${esc(ship.external_carrier)}${ship.external_display_status ? ` · ${esc(label(String(ship.external_display_status).toLowerCase()))}` : ''})` : '';
@@ -705,7 +706,7 @@ function externalBanner(ship) {
     return `<div class="banner mock" style="margin:8px 0">Fulfilled externally by <b>Buy with Amazon</b> — mirrored from Shopify${state}. It updates on each Shopify sync. No Briyo stock is reserved or deducted for it.</div>`;
   }
   const check = COURIER_CHECK[ship.courier_check];
-  return `<div class="banner" style="margin:8px 0">Booked through <b>Delta Velocity</b> — courier, AWB and tracking link from Shopify${state}. It updates on each Shopify sync; when the courier picks it up, stock is reserved by earliest expiry (unless batches were confirmed) and deducted.</div>`
+  return `<div class="banner" style="margin:8px 0">Booked through <b>${esc(AGGREGATOR_NAME[ship.external_provider] || 'the aggregator')}</b> — courier, AWB and tracking link from Shopify${state}. It updates on each Shopify sync; when the courier picks it up, stock is reserved by earliest expiry (unless batches were confirmed) and deducted.</div>`
     + (check ? `<div class="banner mock" role="status" style="margin:8px 0"><b>Courier update to check.</b> ${esc(check)}</div>` : '');
 }
 
@@ -1035,7 +1036,7 @@ function dispatchForm(o) {
     </div>
     ${fk.tracking_id ? `<p class="imp-note">Courier and AWB filled in from Flipkart (${esc(fk.courier || 'courier')} · ${esc(fk.tracking_id)}). Check them before dispatching.</p>` : ''}
     <p class="imp-note">This creates the shipment, takes the stock from the earliest-expiring batches and marks it <b>dispatched</b>: the stock is deducted now.${website
-    ? ' <b>Delta Velocity orders:</b> don\'t dispatch them here. Their parcel and AWB come from Shopify by themselves, and the stock comes off when the courier picks them up.' : ''}</p>
+    ? ' <b>Booked in Shiprocket or Delta Velocity?</b> Don\'t dispatch it here. The courier and AWB come from Shopify by themselves on the next sync, and the stock comes off when the courier picks it up.' : ''}</p>
     <div class="form-error" id="dDispatchError" role="alert" hidden></div>
     <div class="form-actions" style="margin-top:8px"><button class="btn" type="button" id="dDispatchCancel">Cancel</button>
       <button class="btn primary" type="submit" id="dDispatchGo">${icon('truck')}Dispatch and deduct stock</button></div>
@@ -1603,7 +1604,7 @@ async function openShipEdit(orderId) {
   const list = data.shipments || [];
   const ship = (state.openId === o.id && list.find((x) => x.id === state.shipId)) || list.find((x) => Number(x.order_id) === Number(o.id)) || list[0];
   if (!ship) return toast('This order has no shipment yet.', { tone: 'bad' });
-  if (ship.external_fulfillment_id) return toast('This shipment is mirrored from Shopify (Buy with Amazon or Delta Velocity); its courier, AWB and link come from Shopify.', { tone: 'bad' });
+  if (ship.external_fulfillment_id) return toast('This shipment is mirrored from Shopify (Buy with Amazon, Delta Velocity or Shiprocket); its courier, AWB and link come from Shopify.', { tone: 'bad' });
   Object.assign(shipEdit, { order: o, ship });
   // The order number belongs to the shipment's own (lead) order, and only one entered by hand: imports find theirs by it.
   const ownOrder = Number(ship.order_id) === Number(o.id);
@@ -2444,7 +2445,7 @@ const bulk = { file: null, rows: [], busy: false, done: false, channel: 'amazon'
 // The channels a file can be for (lib/bulk-dispatch.js CHANNELS): what the order id is, and a template row.
 const BULK_CHANNELS = {
   amazon: { help: 'Amazon order ids, from orders already imported from the order report. The AWB is optional for them (leave the cell blank); an FBA transfer still needs one.', example: '402-1234567-1234567,AWB-FOR-THIS-ORDER,Amazon Shipping' },
-  website: { help: 'Shopify order numbers (#1001 or 1001). Buy with Amazon and Delta Velocity orders are refused: their parcels come from Shopify.', example: '#1001,AWB-FOR-THIS-ORDER,Delhivery' },
+  website: { help: 'Shopify order numbers (#1001 or 1001). Buy with Amazon, Delta Velocity and Shiprocket orders are refused: their parcels come from Shopify.', example: '#1001,AWB-FOR-THIS-ORDER,Delhivery' },
 };
 const bulkError = (msg) => { $('#bError').textContent = msg; $('#bError').hidden = !msg; };
 const bulkLeaveGuard = (e) => { e.preventDefault(); e.returnValue = ''; };
