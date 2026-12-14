@@ -4735,7 +4735,7 @@ await step('order Dispatch button: courier + AWB → shipment, FEFO reservation,
   if (await onHand(late) !== 4) bad.push('refused dispatch moved stock');
   // The button is on the order drawer.
   const page = await fsp.readFile(new URL('../public/orders.js', import.meta.url), 'utf8');
-  if (!page.includes('id="dDispatch"') || !page.includes('/dispatch`') || !page.includes("Delta Velocity orders:</b> don\\'t dispatch them here")) bad.push('page button');
+  if (!page.includes('id="dDispatch"') || !page.includes('/dispatch`') || !page.includes("Booked in Shiprocket or Delta Velocity?</b> Don\\'t dispatch it here")) bad.push('page button');
   if (bad.length) throw new Error(bad.join('; '));
   return 'bad AWB / Excel number / no courier / unknown order refused; one step → dispatched with AWB, 3 units FEFO (2 early + 1 late); second click and another AWB refused; short stock, cancelled order and an AWB in use refused with nothing changed; button on the drawer';
 });
@@ -9049,6 +9049,77 @@ await step('shopify orders: a Delta Velocity parcel that leaves with no confirme
   if (drift.length) bad.push(`drift ${drift.length}`);
   if (bad.length) throw new Error(bad.join(' | '));
   return 'in transit, no batches → FEFO early batch then later one, in transit, audit source delta_velocity; short of stock → Packed, flagged once with the reason, in "Courier updates to check", nothing reserved; stock received → next update reserves and deducts; confirmed batch kept; bundle → 1 + 2 of its products, none of the bundle; ledgers match';
+});
+
+await step('shopify orders: Shiprocket fulfilments (briyosupplements.shiprocket.co links) come in like Delta Velocity — new shipment or linked to the one typed with the same AWB, courier matched from "Blue Dart Surface", stock reserved by FEFO and deducted once, delivered completes the order', async () => {
+  const bad = [];
+  const FGID = (n) => `gid://shopify/Fulfillment/${SH_NUM}${n}7`;
+  const AWB = (n) => `7735460${n}`;
+  const ful = (n, display, company = 'Blue Dart Surface') => ({ id: FGID(n), name: `#${n}-F1`, status: 'SUCCESS', displayStatus: display,
+    createdAt: new Date(Date.now() - 3600000).toISOString(), updatedAt: new Date().toISOString(), inTransitAt: null, deliveredAt: null,
+    estimatedDeliveryAt: null, trackingInfo: [{ company, number: AWB(n), url: `https://briyosupplements.shiprocket.co/tracking/${AWB(n)}` }] });
+  const order = (n, display, lines, company) => ({ ...shOrder(n, { created: new Date(Date.now() - 7200000).toISOString(), lines }),
+    tags: ['Prepaid', 'Non Buy with Amazon'], fulfillments: [ful(n, display, company)], updatedAt: new Date().toISOString() });
+  const store = [];
+  const gql = shFake(() => store);
+  const sync = () => runShopifySync({ window: { days: 1 }, dryRun: false, gql, actor: SH_ACTOR });
+  const gid = (n) => `${SH_PREFIX}${String(n).padStart(4, '0')}`;
+  const oid = async (n) => Number((await getPool().query('SELECT id FROM orders WHERE source_order_id = $1', [gid(n)])).rows[0]?.id);
+  const ships = async (n) => orderShipments(await oid(n));
+  const touch = (n, display) => {
+    const o = store.find((x) => x.id === gid(n));
+    Object.assign(o.fulfillments[0], { displayStatus: display, updatedAt: new Date(Date.now() + 1000).toISOString() });
+    o.updatedAt = new Date(Date.now() + 1000).toISOString();
+  };
+  const moved = async (sid) => (await getPool().query(`SELECT coalesce(-sum(quantity), 0)::int q FROM inventory_movements WHERE movement_type = 'shipment_dispatched' AND shipment_id = $1`, [sid])).rows[0].q;
+  const B = (await createSku({ sku: `${TS}-SRK-B`, product_name: 'Shiprocket product' }, { actor: ACTOR })).id;
+  await receiveInventory({ sku_id: B, batch_number: 'SRK-B-1', expiry_date: dayOffset(200), quantity: 10, request_id: rid() }, { actor: ACTOR });
+  const blueDart = (await listCouriers()).find((c) => c.name === 'Blue Dart');
+  const delhivery = (await listCouriers()).find((c) => c.name === 'Delhivery');
+  const led0 = await ledgerSum(B);
+
+  // 9321: booked in Shiprocket only, in transit → a new Shiprocket shipment, courier Blue Dart, stock reserved by FEFO and deducted.
+  store.push(order(9321, 'IN_TRANSIT', [{ sku: `${TS}-SRK-B`, qty: 2 }]));
+  // 9322: Delhivery Air; the team also typed and dispatched the same AWB in Briyo → linked to that shipment, never a second one, never deducted twice.
+  // It reaches Briyo first with no fulfilment (the team types the AWB), then Shiprocket's fulfilment arrives.
+  const o9322 = order(9322, 'IN_TRANSIT', [{ sku: `${TS}-SRK-B`, qty: 1 }], 'Delhivery Air');
+  const f9322 = o9322.fulfillments;
+  o9322.fulfillments = [];
+  store.push(o9322);
+  await sync();
+  const o22 = await oid(9322);
+  await createShipment({ ...R('website'), channel: 'website', source_order_id: gid(9322), courier_partner_id: delhivery.id, tracking_id: AWB(9322), shipment_status: 'packed' }, { actor: ACTOR, addToExisting: true });
+  const typed = (await orderShipments(o22)).find((x) => x.tracking_id === AWB(9322));
+  if (typed) {
+    const { reserveShipmentStock: rsv } = await import('../lib/inventory.js');
+    const b = Number((await getPool().query(`SELECT id FROM inventory_batches WHERE sku_id = $1 LIMIT 1`, [B])).rows[0].id);
+    await rsv(typed.id, [{ batch_id: b, quantity: 1 }], { actor: ACTOR });
+    await updateShipment(o22, typed.id, { shipment_status: 'dispatched' }, { actor: ACTOR, version: typed.version });
+  }
+  o9322.fulfillments = f9322;
+  touch(9322, 'IN_TRANSIT');
+  await sync();
+  const s21 = (await ships(9321));
+  if (s21.length !== 1 || s21[0].external_provider !== 'shiprocket' || s21[0].shipment_status !== 'in_transit' || s21[0].courier_partner_id !== blueDart.id
+    || s21[0].tracking_id !== AWB(9321) || await moved(s21[0].id) !== 2) bad.push(`9321 new ${JSON.stringify(s21.map((x) => [x.external_provider, x.shipment_status, x.courier_partner_id, x.tracking_id]))}`);
+  const s22 = (await ships(9322));
+  if (s22.length !== 1 || s22[0].external_provider !== 'shiprocket' || s22[0].id !== typed?.id || s22[0].shipment_status !== 'in_transit' || await moved(s22[0].id) !== 1) bad.push(`9322 linked ${JSON.stringify(s22.map((x) => [x.id, x.external_provider, x.shipment_status]))}`);
+  // Delivered in Shiprocket → delivered here, and the order is completed; a re-sync changes nothing.
+  touch(9321, 'DELIVERED');
+  await sync();
+  await sync();
+  const s21b = (await ships(9321));
+  if (s21b.length !== 1 || s21b[0].shipment_status !== 'delivered' || (await getOrder(await oid(9321))).order_status !== 'completed') bad.push(`9321 delivered ${s21b.map((x) => x.shipment_status)}`);
+  if (await ledgerSum(B) - led0 !== -3) bad.push(`ledger ${await ledgerSum(B) - led0}`);
+  // The page names Shiprocket on the parcel and in the dispatch note; bulk dispatch refuses a Shiprocket order.
+  const page = await fsp.readFile(new URL('../public/orders.js', import.meta.url), 'utf8');
+  if (!page.includes("shiprocket: 'Shiprocket'") || !page.includes('Booked in Shiprocket or Delta Velocity?')) bad.push('page wording');
+  const { previewBulkDispatch: pbd } = await import('../lib/bulk-dispatch.js');
+  const pv = await pbd(Buffer.from(`order-id,awb,courier\n#SH${SH_NUM.slice(-5)}-9321,X-SRK-1,Delhivery\n`), 'srk.csv', { channel: 'website' }).catch((e) => ({ error: e.message }));
+  const row = JSON.stringify(pv);
+  if (!/Shiprocket already carries this order/.test(row)) bad.push(`bulk dispatch ${row.slice(0, 300)}`);
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'Shiprocket-only order → new Shiprocket shipment, courier Blue Dart from "Blue Dart Surface", FEFO reserved and 2 deducted; typed + dispatched same AWB → linked, deducted once; delivered → order completed; re-sync idempotent; page names Shiprocket; bulk dispatch refuses it';
 });
 
 await step('shopify orders: a Delta Velocity parcel whose first update is attempted delivery has left — with stock it moves to In transit (FEFO reserved and deducted) and still shows delivery attempted; short of stock it stays Packed for checking', async () => {
