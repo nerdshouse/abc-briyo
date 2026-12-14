@@ -11425,7 +11425,7 @@ await step('careers host detection behind a proxy — the Host header decides, n
 await step('overview: each member sees only their departments; numbers match the records; signed out refused', async () => {
   const bad = [];
   const keys = async (who) => { const r = await internal(who, 'GET', '/api/overview'); return r.status === 200 ? Object.keys(r.body.sections).sort().join() : `HTTP ${r.status}`; };
-  const want = { mgr: 'hr', multi: 'commerce,hr,inventory,logistics,shipments', nonHr: 'support', adm: 'commerce,hr,ingest,inventory,logistics,marketing,shipments,support,team' };
+  const want = { mgr: 'hr', multi: 'commerce,hr,inventory,logistics,pickups,shipments', nonHr: 'support', adm: 'commerce,hr,ingest,inventory,logistics,marketing,pickups,shipments,support,team' };
   for (const [who, k] of Object.entries(want)) { const got = await keys(who); if (got !== k) bad.push(`${who}: ${got} ≠ ${k}`); }
   if ((await internal(null, 'GET', '/api/overview')).status !== 401) bad.push('signed out not refused');
   const page = await internal(null, 'GET', '/overview');
@@ -15020,6 +15020,46 @@ await step('order status follows its parcels: Completed once every shipment is d
   if (await statusOf(d) !== 'cancelled' || await statusOf(e) !== 'new' || await statusOf(f) !== 'completed' || sweep.completed !== 1 || again.completed !== 0 || again.reopened !== 0) bad.push(`sweep ${JSON.stringify([sweep, again, await statusOf(d), await statusOf(e), await statusOf(f)])}`);
   if (bad.length) throw new Error(bad.join(' | '));
   return 'delivered → completed in the same save (logged new → completed, version bumped); RTO → back to new, delivered again → completed; a hand-set status survives an RTO; two parcels wait for both; cancelled and parcel-less orders untouched; a synced delivery is completed by the sweep; a second sweep changes nothing';
+});
+
+await step('pickups: Overview card and Orders views — waiting (booked < 24 h), delayed (booked > 24 h, not left), picked up today; no AWB, Buy with Amazon and cancelled left out; scheduled = their sum', async () => {
+  const bad = [];
+  const pool = getPool();
+  const { overviewFor } = await import('../lib/overview.js');
+  const dl = (await listCouriers()).find((x) => x.name === 'Delhivery');
+  const P = `${TEST_ORDER}-PK`;
+  const mk = async (tag, { awb = `${TS}-PK-${tag}`, status = 'packed', bookedHoursAgo = 1, cancelled = false, bwa = false, dispatchedToday = false } = {}) => {
+    const id = await createOrder({ ...R('amazon'), channel: 'amazon', source_order_id: `${P}-${tag}`, order_date: NOW(), order_value: '100' }, { actor: ACTOR });
+    const sh = (await orderShipments(id))[0];
+    await pool.query(`UPDATE order_shipments SET tracking_id = $2, courier_partner_id = $3, shipment_status = $4, created_at = now() - ($5 || ' hours')::interval,
+      dispatch_date = CASE WHEN $6 THEN now() ELSE NULL END, external_source = CASE WHEN $7 THEN 'shopify' END,
+      external_provider = CASE WHEN $7 THEN 'bwa' END, external_fulfillment_id = CASE WHEN $7 THEN 'gid://shopify/Fulfillment/' || (900000000 + $8::int)::text END WHERE id = $1`,
+    [sh.id, awb, dl.id, status, String(bookedHoursAgo), dispatchedToday, bwa, id]);
+    if (cancelled) await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE id = $1`, [id]);
+    return id;
+  };
+  const counts = async () => (await overviewFor({ caps: ['logistics.view'], isAdmin: false })).sections.pickups;
+  const before = await counts();
+  await mk('WAIT');                                              // waiting
+  await mk('LATE', { bookedHoursAgo: 30 });                       // delayed
+  await mk('LATE2', { bookedHoursAgo: 50, status: 'not_ready' }); // delayed
+  await mk('GONE', { status: 'in_transit', dispatchedToday: true, bookedHoursAgo: 5 }); // picked up today
+  await mk('NOAWB', { awb: null });                               // not booked
+  await mk('BWA', { bwa: true, bookedHoursAgo: 40 });             // Amazon's parcel
+  await mk('CANC', { cancelled: true, bookedHoursAgo: 40 });      // cancelled order
+  const after = await counts();
+  const d = (k) => after[k] - before[k];
+  if (!after.ok || d('waiting') !== 1 || d('delayed') !== 2 || d('picked_up_today') !== 1 || d('scheduled_today') !== 4) bad.push(`overview ${JSON.stringify({ before, after })}`);
+  if (!after.by_courier.some((c) => c.courier === 'Delhivery' && c.delayed >= 2)) bad.push(`by courier ${JSON.stringify(after.by_courier)}`);
+  const inView = async (view) => (await listOrders({ view, q: P })).orders.map((o) => o.source_order_id.replace(`${P}-`, '')).sort().join(',');
+  if (await inView('pickup_waiting') !== 'WAIT' || await inView('pickup_delayed') !== 'LATE,LATE2' || await inView('picked_up_today') !== 'GONE') bad.push(`views ${await inView('pickup_waiting')} | ${await inView('pickup_delayed')} | ${await inView('picked_up_today')}`);
+  const full = await overviewFor({ caps: ['logistics.view'], isAdmin: false });
+  if (!full.attention.some((a) => a.href === '/orders?view=pickup_delayed' && a.count === after.delayed)) bad.push('delayed not in attention');
+  const page = await fsp.readFile(new URL('../public/overview.js', import.meta.url), 'utf8');
+  if (!page.includes("rows: [['pickups'], ['shipments', 'inventory']") || !page.includes("stat('Delayed'")) bad.push('overview card');
+  await purgeTestOrders(P);
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'waiting +1, delayed +2 (30 h and 50 h), picked up today +1, scheduled +4; no AWB, Buy with Amazon and a cancelled order not counted; by courier; Orders views list the same parcels; delayed in attention; card on the Overview';
 });
 
 await step('affiliates admin cleanup', async () => {
