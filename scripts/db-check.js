@@ -15072,6 +15072,63 @@ await step('pickups: Overview card and Orders views — waiting (booked < 24 h),
   return 'waiting +1, delayed +3 (30 h, 50 h, Shiprocket booked 40 h ago), picked up today +1, scheduled +5; no AWB, Buy with Amazon, a cancelled order and parcels Shiprocket reports delivered / cancelled / attempted not counted; by courier; Orders views list the same parcels; delayed in attention; card on the Overview';
 });
 
+await step('accounts MTR report: invoice no. = order no., line amounts after discount with GST (CGST + SGST in Gujarat, else IGST), HSN from the product, shipping on the first line only, cancelled left out; HSN validated', async () => {
+  const bad = [];
+  const pool = getPool();
+  const { exportOrdersMtr, MTR_HEADER } = await import('../lib/orders.js');
+  const { readXlsx } = await import('../lib/xlsx.js');
+  const P = `${TEST_ORDER}-MTR`;
+  const sku = (await createSku({ sku: `${TS}-MTR`, product_name: 'MTR product', hsn_code: '21069099' }, { actor: ACTOR })).id;
+  await expectErr('bad hsn', () => createSku({ sku: `${TS}-MTR-BAD`, product_name: 'Bad HSN', hsn_code: '21AB' }, { actor: ACTOR }), (e) => e.status === 400);
+  let gid = 993000100;
+  const mk = async (tag, { state, city, lines, shipping, cancelled = false, orderDiscount = 0 }) => {
+    const { rows: [o] } = await pool.query(`INSERT INTO orders (channel, source_order_id, source, order_status, order_date, customer_name, created_by, source_payload)
+      VALUES ('website', $1, 'shopify_sync', $2, now() - interval '2 hours', 'Asha K', $3, $4) RETURNING id`,
+    [`${P}-${tag}`, cancelled ? 'cancelled' : 'new', ACTOR, JSON.stringify({ shopify: { name: `#MTR${tag}`, ship_to: { city, state } } })]);
+    gid += 1;
+    await pool.query(`INSERT INTO order_financial_snapshots (order_id, shopify_order_gid, sequence, content_hash, shop_currency, presentment_currency, taxes_included,
+        financial_status, current_subtotal, current_total_tax, current_shipping, current_total_discounts, current_total_price, total_price, total_refunded, total_refunded_shipping, money)
+      VALUES ($1, $2, 1, $3, 'INR', 'INR', true, 'PAID', 0, 0, $4, $5, 0, 0, 0, 0, '{}')`, [o.id, `gid://shopify/Order/${gid}`, crypto.createHash('sha256').update(`mtr-${tag}`).digest('hex'), shipping, orderDiscount]);
+    for (const [i, l] of lines.entries()) {
+      await pool.query(`INSERT INTO order_items (order_id, source_line_item_id, sku, title, quantity, item_price, item_tax, promotion_discount, sku_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [o.id, `mtr-${tag}-${i}`, l.code, l.title, l.qty, l.price, l.tax, l.discount ?? null, sku]);
+    }
+    return Number(o.id);
+  };
+  await mk('GJ', { state: 'Gujarat', city: 'Surat', shipping: 40, lines: [{ code: 'CDKT-4507', title: 'OrthoMax', qty: 1, price: 590, tax: 28.10, discount: -59 }, { code: 'D3K-1000', title: 'D3 1000', qty: 1, price: 300, tax: 14.29 }] });
+  await mk('MH', { state: 'Maharashtra', city: 'Pune', shipping: 0, lines: [{ code: 'MW3N-6715', title: 'Women multi', qty: 2, price: 200, tax: 9.52 }] });
+  await mk('CX', { state: 'Gujarat', city: 'Surat', shipping: 0, cancelled: true, lines: [{ code: 'X', title: 'Cancelled', qty: 1, price: 100, tax: 4.76 }] });
+  // A discount on the whole order (the prepaid offer), on no line: ₹50 over ₹300 + ₹200 → ₹30 + ₹20, so the lines are what was paid.
+  await mk('OD', { state: 'Kerala', city: 'Kochi', shipping: 58, orderDiscount: 50, lines: [{ code: 'OD-A', title: 'A', qty: 1, price: 300, tax: 0 }, { code: 'OD-B', title: 'B', qty: 1, price: 200, tax: 0 }] });
+  const r = await exportOrdersMtr({ channel: 'website', q: P });
+  const H = (name) => MTR_HEADER.indexOf(name);
+  const by = (num, code) => r.rows.find((x) => x[H('Invoice Number')] === num && x[H('Sku')] === code);
+  const g1 = by('MTRGJ', 'CDKT-4507'); const g2 = by('MTRGJ', 'D3K-1000'); const m1 = by('MTRMH', 'MW3N-6715');
+  if (r.rows.length !== 5 || r.rows.some((x) => x[H('Invoice Number')] === 'MTRCX')) bad.push(`rows ${r.rows.length}`);
+  const oa = by('MTROD', 'OD-A'); const ob = by('MTROD', 'OD-B');
+  if (oa?.[H('Invoice Amount')] !== 270 || oa?.[H('Item Promo Discount Basis')] !== -30 || ob?.[H('Invoice Amount')] !== 180 || ob?.[H('Item Promo Discount Basis')] !== -20
+    || oa?.[H('Total Tax Amount')] !== 12.86 || oa?.[H('Shipping Amount')] !== 58 || ob?.[H('Shipping Amount')] !== 0) bad.push(`order discount ${JSON.stringify([oa, ob])}`);
+  // GST at 5% inside the price, never Shopify's line tax (28.10 here, which carries shipping GST): 531 × 5 / 105 = 25.29.
+  if (!g1 || g1[H('Invoice Amount')] !== 531 || g1[H('Tax Exclusive Gross')] !== 505.71 || g1[H('Total Tax Amount')] !== 25.29 || Math.round((g1[H('Cgst Tax')] + g1[H('Sgst Tax')]) * 100) !== 2529 || Math.abs(g1[H('Cgst Tax')] - g1[H('Sgst Tax')]) > 0.011
+    || g1[H('Igst Tax')] !== 0 || g1[H('Shipping Amount')] !== 40 || g1[H('Shipping Amount Excl GST')] !== 38.1 || g1[H('Shipping GST')] !== 1.9 || g1[H('Item Promo Discount Basis')] !== -59 || g1[H('Hsn/sac')] !== '21069099'
+    || g1[H('Order Id')] !== 'MTRGJ' || g1[H('Transaction Type')] !== 'Shipment' || g1[H('Bill From State')] !== 'GUJARAT' || g1[H('Ship To State')] !== 'GUJARAT' || g1[H('Customer Name ')] !== 'Asha K') bad.push(`gujarat line ${JSON.stringify(g1)}`);
+  if (!g2 || g2[H('Shipping Amount')] !== 0 || g2[H('Shipping Amount Excl GST')] !== 0 || g2[H('Shipping GST')] !== 0 || g2[H('Invoice Amount')] !== 300 || g2[H('Total Tax Amount')] !== 14.29 || Math.round((g2[H('Cgst Tax')] + g2[H('Sgst Tax')]) * 100) !== 1429) bad.push(`second line ${JSON.stringify(g2)}`);
+  if (!m1 || m1[H('Igst Tax')] !== 9.52 || m1[H('Cgst Tax')] !== 0 || m1[H('Quantity')] !== 2 || m1[H('Invoice Amount')] !== 200 || m1[H('Tax Exclusive Gross')] !== 190.48) bad.push(`maharashtra ${JSON.stringify(m1)}`);
+  // Through the route: an Excel file in their column order, named for accounts.
+  const app = express();
+  app.use((req, _res, next) => { req.session = { caps: ['logistics.view'] }; next(); });
+  app.use('/api/orders', ordersRouterForTest);
+  const server = app.listen(0);
+  try {
+    const x = await fetch(`http://127.0.0.1:${server.address().port}/api/orders/export?format=mtr&channel=website&q=${encodeURIComponent(P)}`);
+    const sheet = readXlsx(Buffer.from(await x.arrayBuffer()));
+    if (x.status !== 200 || !/-accounts-mtr-\d{4}-\d{2}-\d{2}\.xlsx/.test(x.headers.get('content-disposition')) || JSON.stringify(sheet[0]) !== JSON.stringify(MTR_HEADER) || sheet.length !== 6) bad.push(`route ${x.status} ${x.headers.get('content-disposition')}`);
+  } finally { server.close(); }
+  await purgeTestOrders(P);
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; cancelled left out; route → Excel in their exact columns; a bad HSN refused';
+});
+
 await step('affiliates admin cleanup', async () => {
   let n = 0;
   for (const actor of [...Object.values(AFN), 'HR admin', 'db-check-overview-commerce', 'db-check-commissions']) {
