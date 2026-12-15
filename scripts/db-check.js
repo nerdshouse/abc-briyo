@@ -15047,19 +15047,29 @@ await step('pickups: Overview card and Orders views — waiting (booked < 24 h),
   await mk('NOAWB', { awb: null });                               // not booked
   await mk('BWA', { bwa: true, bookedHoursAgo: 40 });             // Amazon's parcel
   await mk('CANC', { cancelled: true, bookedHoursAgo: 40 });      // cancelled order
+  // Shiprocket says delivered / the booking was cancelled, while Briyo still shows Packed: not waiting for a pickup.
+  for (const [tag, ext, disp] of [['GONEX', 'SUCCESS', 'DELIVERED'], ['CANCX', 'CANCELLED', 'CANCELED'], ['TRYX', 'SUCCESS', 'ATTEMPTED_DELIVERY']]) {
+    const id = await mk(tag, { bookedHoursAgo: 40 });
+    await pool.query(`UPDATE order_shipments SET external_source = 'shopify', external_provider = 'shiprocket', external_fulfillment_id = 'gid://shopify/Fulfillment/' || (910000000 + $2::int)::text,
+      external_status = $3, external_display_status = $4 WHERE order_id = $1`, [id, id, ext, disp]);
+  }
+  // Shiprocket booked and not picked up yet (CONFIRMED) is still delayed.
+  const sr = await mk('SRWAIT', { bookedHoursAgo: 40 });
+  await pool.query(`UPDATE order_shipments SET external_source = 'shopify', external_provider = 'shiprocket', external_fulfillment_id = 'gid://shopify/Fulfillment/' || (920000000 + $2::int)::text,
+    external_status = 'SUCCESS', external_display_status = 'CONFIRMED' WHERE order_id = $1`, [sr, sr]);
   const after = await counts();
   const d = (k) => after[k] - before[k];
-  if (!after.ok || d('waiting') !== 1 || d('delayed') !== 2 || d('picked_up_today') !== 1 || d('scheduled_today') !== 4) bad.push(`overview ${JSON.stringify({ before, after })}`);
+  if (!after.ok || d('waiting') !== 1 || d('delayed') !== 3 || d('picked_up_today') !== 1 || d('scheduled_today') !== 5) bad.push(`overview ${JSON.stringify({ before, after })}`);
   if (!after.by_courier.some((c) => c.courier === 'Delhivery' && c.delayed >= 2)) bad.push(`by courier ${JSON.stringify(after.by_courier)}`);
   const inView = async (view) => (await listOrders({ view, q: P })).orders.map((o) => o.source_order_id.replace(`${P}-`, '')).sort().join(',');
-  if (await inView('pickup_waiting') !== 'WAIT' || await inView('pickup_delayed') !== 'LATE,LATE2' || await inView('picked_up_today') !== 'GONE') bad.push(`views ${await inView('pickup_waiting')} | ${await inView('pickup_delayed')} | ${await inView('picked_up_today')}`);
+  if (await inView('pickup_waiting') !== 'WAIT' || await inView('pickup_delayed') !== 'LATE,LATE2,SRWAIT' || await inView('picked_up_today') !== 'GONE') bad.push(`views ${await inView('pickup_waiting')} | ${await inView('pickup_delayed')} | ${await inView('picked_up_today')}`);
   const full = await overviewFor({ caps: ['logistics.view'], isAdmin: false });
   if (!full.attention.some((a) => a.href === '/orders?view=pickup_delayed' && a.count === after.delayed)) bad.push('delayed not in attention');
   const page = await fsp.readFile(new URL('../public/overview.js', import.meta.url), 'utf8');
   if (!page.includes("rows: [['pickups'], ['shipments', 'inventory']") || !page.includes("stat('Delayed'")) bad.push('overview card');
   await purgeTestOrders(P);
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'waiting +1, delayed +2 (30 h and 50 h), picked up today +1, scheduled +4; no AWB, Buy with Amazon and a cancelled order not counted; by courier; Orders views list the same parcels; delayed in attention; card on the Overview';
+  return 'waiting +1, delayed +3 (30 h, 50 h, Shiprocket booked 40 h ago), picked up today +1, scheduled +5; no AWB, Buy with Amazon, a cancelled order and parcels Shiprocket reports delivered / cancelled / attempted not counted; by courier; Orders views list the same parcels; delayed in attention; card on the Overview';
 });
 
 await step('affiliates admin cleanup', async () => {
