@@ -15097,14 +15097,34 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
   };
   await mk('GJ', { state: 'Gujarat', city: 'Surat', shipping: 40, lines: [{ code: 'CDKT-4507', title: 'OrthoMax', qty: 1, price: 590, tax: 28.10, discount: -59 }, { code: 'D3K-1000', title: 'D3 1000', qty: 1, price: 300, tax: 14.29 }] });
   await mk('MH', { state: 'Maharashtra', city: 'Pune', shipping: 0, lines: [{ code: 'MW3N-6715', title: 'Women multi', qty: 2, price: 200, tax: 9.52 }] });
+  // A bundle (₹849, D3 ₹385 + B12 ₹215 + fish oil ₹509 on their own) sold ×1 with ₹30 off, and a Pack of 3 line sold ×2.
+  const d3 = (await createSku({ sku: `${TS}-MTR-D3`, product_name: 'D3 2000', hsn_code: '30045010', list_price: '385' }, { actor: ACTOR })).id;
+  const b12 = (await createSku({ sku: `${TS}-MTR-B12`, product_name: 'B12', list_price: 215 }, { actor: ACTOR })).id;
+  const fo = (await createSku({ sku: `${TS}-MTR-FO`, product_name: 'Fish oil', list_price: 509 }, { actor: ACTOR })).id;
+  await expectErr('bad price', () => createSku({ sku: `${TS}-MTR-BADP`, product_name: 'Bad price', list_price: 'abc' }, { actor: ACTOR }), (e) => e.status === 400);
+  const bun = (await createSku({ sku: `${TS}-MTR-BUN`, product_name: 'Daily Essentials Bundle' }, { actor: ACTOR })).id;
+  await setBundleComponents(bun, [{ sku_id: d3, quantity: 1 }, { sku_id: b12, quantity: 1 }, { sku_id: fo, quantity: 1 }], { actor: ACTOR });
+  const bo = await mk('BU', { state: 'Kerala', city: 'Kochi', shipping: 0, lines: [{ code: 'BNDL-DAILY', title: 'Daily Essentials Bundle', qty: 1, price: 849, tax: 0, discount: -30 }, { code: 'CDKT-3', title: 'OrthoMax', qty: 2, price: 1094, tax: 0 }] });
+  await pool.query(`UPDATE order_items SET sku_id = $2 WHERE order_id = $1 AND sku = 'BNDL-DAILY'`, [bo, bun]);
+  await pool.query(`UPDATE order_items SET matched_units_per_listing = 3 WHERE order_id = $1 AND sku = 'CDKT-3'`, [bo]);
   await mk('CX', { state: 'Gujarat', city: 'Surat', shipping: 0, cancelled: true, lines: [{ code: 'X', title: 'Cancelled', qty: 1, price: 100, tax: 4.76 }] });
   // A discount on the whole order (the prepaid offer), on no line: ₹50 over ₹300 + ₹200 → ₹30 + ₹20, so the lines are what was paid.
   await mk('OD', { state: 'Kerala', city: 'Kochi', shipping: 58, orderDiscount: 50, lines: [{ code: 'OD-A', title: 'A', qty: 1, price: 300, tax: 0 }, { code: 'OD-B', title: 'B', qty: 1, price: 200, tax: 0 }] });
   const r = await exportOrdersMtr({ channel: 'website', q: P });
   const H = (name) => MTR_HEADER.indexOf(name);
+  const r2t = (n) => Math.round(n * 100) / 100;
   const by = (num, code) => r.rows.find((x) => x[H('Invoice Number')] === num && x[H('Sku')] === code);
   const g1 = by('MTRGJ', 'CDKT-4507'); const g2 = by('MTRGJ', 'D3K-1000'); const m1 = by('MTRMH', 'MW3N-6715');
-  if (r.rows.length !== 5 || r.rows.some((x) => x[H('Invoice Number')] === 'MTRCX')) bad.push(`rows ${r.rows.length}`);
+  const bu = r.rows.filter((x) => x[H('Invoice Number')] === 'MTRBU');
+  const part = (code) => bu.find((x) => x[H('Sku')] === code);
+  const pd3 = part(`${TS}-MTR-D3`); const pb12 = part(`${TS}-MTR-B12`); const pfo = part(`${TS}-MTR-FO`); const p3 = part('CDKT-3');
+  // 849 × 385/1109 = 294.74, × 215/1109 = 164.59, fish oil the rest; ₹30 off shared the same way; adds up to 819.
+  if (bu.length !== 4 || pd3?.[H('Invoice Amount')] !== r2t(294.74 - 10.41) || pb12?.[H('Invoice Amount')] !== r2t(164.59 - 5.82) || pd3?.[H('Hsn/sac')] !== '30045010'
+    || pd3?.[H('Pack Size ')] !== 'Bundle' || pd3?.[H('Total Qty')] !== 1 || !/D3 2000 \(Daily Essentials Bundle\)/.test(pd3?.[H('Item Description')] || '')
+    || Math.round(bu.filter((x) => x !== p3).reduce((a, x) => a + x[H('Invoice Amount')], 0) * 100) !== 81900
+    || p3?.[H('Quantity')] !== 2 || p3?.[H('Total Qty')] !== 6 || p3?.[H('Pack Size ')] !== 'Pack of 3' || p3?.[H('Invoice Amount')] !== 1094) bad.push(`bundle ${JSON.stringify(bu)}`);
+  if (g1?.[H('Total Qty')] !== 1 || m1?.[H('Total Qty')] !== 2) bad.push('total qty single');
+  if (r.rows.length !== 9 || r.rows.some((x) => x[H('Invoice Number')] === 'MTRCX')) bad.push(`rows ${r.rows.length}`);
   const oa = by('MTROD', 'OD-A'); const ob = by('MTROD', 'OD-B');
   if (oa?.[H('Invoice Amount')] !== 270 || oa?.[H('Item Promo Discount Basis')] !== -30 || ob?.[H('Invoice Amount')] !== 180 || ob?.[H('Item Promo Discount Basis')] !== -20
     || oa?.[H('Total Tax Amount')] !== 12.86 || oa?.[H('Shipping Amount')] !== 58 || ob?.[H('Shipping Amount')] !== 0) bad.push(`order discount ${JSON.stringify([oa, ob])}`);
@@ -15122,11 +15142,11 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
   try {
     const x = await fetch(`http://127.0.0.1:${server.address().port}/api/orders/export?format=mtr&channel=website&q=${encodeURIComponent(P)}`);
     const sheet = readXlsx(Buffer.from(await x.arrayBuffer()));
-    if (x.status !== 200 || !/-accounts-mtr-\d{4}-\d{2}-\d{2}\.xlsx/.test(x.headers.get('content-disposition')) || JSON.stringify(sheet[0]) !== JSON.stringify(MTR_HEADER) || sheet.length !== 6) bad.push(`route ${x.status} ${x.headers.get('content-disposition')}`);
+    if (x.status !== 200 || !/-accounts-mtr-\d{4}-\d{2}-\d{2}\.xlsx/.test(x.headers.get('content-disposition')) || JSON.stringify(sheet[0]) !== JSON.stringify(MTR_HEADER) || sheet.length !== 10) bad.push(`route ${x.status} ${x.headers.get('content-disposition')}`);
   } finally { server.close(); }
   await purgeTestOrders(P);
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; cancelled left out; route → Excel in their exact columns; a bad HSN refused';
+  return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; a ₹849 bundle → 3 product rows shared by website price (adding up to the paid ₹819), Pack of 3 × 2 → Total Qty 6; cancelled left out; route → Excel in their exact columns; a bad HSN refused';
 });
 
 await step('affiliates admin cleanup', async () => {
