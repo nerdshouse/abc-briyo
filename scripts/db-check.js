@@ -15107,6 +15107,9 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
   const bo = await mk('BU', { state: 'Kerala', city: 'Kochi', shipping: 0, lines: [{ code: 'BNDL-DAILY', title: 'Daily Essentials Bundle', qty: 1, price: 849, tax: 0, discount: -30 }, { code: 'CDKT-3', title: 'OrthoMax', qty: 2, price: 1094, tax: 0 }] });
   await pool.query(`UPDATE order_items SET sku_id = $2 WHERE order_id = $1 AND sku = 'BNDL-DAILY'`, [bo, bun]);
   await pool.query(`UPDATE order_items SET matched_units_per_listing = 3 WHERE order_id = $1 AND sku = 'CDKT-3'`, [bo]);
+  // Cancelled in Shopify but still open in Briyo (it had an AWB): left out too.
+  await mk('SC', { state: 'Gujarat', city: 'Surat', shipping: 0, lines: [{ code: 'SC-1', title: 'Shopify-cancelled', qty: 1, price: 100, tax: 0 }] });
+  await pool.query(`UPDATE orders SET source_payload = jsonb_set(source_payload, '{shopify,cancelled_at}', '"2026-11-28T05:36:55Z"') WHERE source_order_id = $1`, [`${P}-SC`]);
   await mk('CX', { state: 'Gujarat', city: 'Surat', shipping: 0, cancelled: true, lines: [{ code: 'X', title: 'Cancelled', qty: 1, price: 100, tax: 4.76 }] });
   // A discount on the whole order (the prepaid offer), on no line: ₹50 over ₹300 + ₹200 → ₹30 + ₹20, so the lines are what was paid.
   await mk('OD', { state: 'Kerala', city: 'Kochi', shipping: 58, orderDiscount: 50, lines: [{ code: 'OD-A', title: 'A', qty: 1, price: 300, tax: 0 }, { code: 'OD-B', title: 'B', qty: 1, price: 200, tax: 0 }] });
@@ -15124,7 +15127,7 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
     || Math.round(bu.filter((x) => x !== p3).reduce((a, x) => a + x[H('Invoice Amount')], 0) * 100) !== 81900
     || p3?.[H('Quantity')] !== 2 || p3?.[H('Total Qty')] !== 6 || p3?.[H('Pack Size ')] !== 'Pack of 3' || p3?.[H('Invoice Amount')] !== 1094) bad.push(`bundle ${JSON.stringify(bu)}`);
   if (g1?.[H('Total Qty')] !== 1 || m1?.[H('Total Qty')] !== 2) bad.push('total qty single');
-  if (r.rows.length !== 9 || r.rows.some((x) => x[H('Invoice Number')] === 'MTRCX')) bad.push(`rows ${r.rows.length}`);
+  if (r.rows.length !== 9 || r.rows.some((x) => ['MTRCX', 'MTRSC'].includes(x[H('Invoice Number')]))) bad.push(`rows ${r.rows.length}`);
   const oa = by('MTROD', 'OD-A'); const ob = by('MTROD', 'OD-B');
   if (oa?.[H('Invoice Amount')] !== 270 || oa?.[H('Item Promo Discount Basis')] !== -30 || ob?.[H('Invoice Amount')] !== 180 || ob?.[H('Item Promo Discount Basis')] !== -20
     || oa?.[H('Total Tax Amount')] !== 12.86 || oa?.[H('Shipping Amount')] !== 58 || ob?.[H('Shipping Amount')] !== 0) bad.push(`order discount ${JSON.stringify([oa, ob])}`);
@@ -15146,7 +15149,7 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
   } finally { server.close(); }
   await purgeTestOrders(P);
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; a ₹849 bundle → 3 product rows shared by website price (adding up to the paid ₹819), Pack of 3 × 2 → Total Qty 6; cancelled left out; route → Excel in their exact columns; a bad HSN refused';
+  return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; a ₹849 bundle → 3 product rows shared by website price (adding up to the paid ₹819), Pack of 3 × 2 → Total Qty 6; cancelled (in Briyo or only in Shopify) left out; route → Excel in their exact columns; a bad HSN refused';
 });
 
 await step('affiliates admin cleanup', async () => {
