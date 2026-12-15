@@ -391,6 +391,7 @@ function renderSku() {
         <dt>Product</dt><dd>${esc(s.product_name)}</dd>
         ${s.variant_name ? `<dt>Variant</dt><dd>${esc(s.variant_name)}</dd>` : ''}
         ${s.category ? `<dt>Category</dt><dd>${esc(s.category)}</dd>` : ''}
+        <dt>HSN code</dt><dd class="mono">${s.hsn_code ? esc(s.hsn_code) : '<span class="soft">Not set: add it with Edit</span>'}</dd>
         <dt>Unit</dt><dd>${esc(s.unit_type)}</dd>
         <dt>Inventory</dt><dd>${s.is_bundle ? 'Bundle — each product inside is reserved and deducted at dispatch' : s.track_inventory ? 'Tracked — stock is reserved and deducted at dispatch' : 'Not tracked — no stock check at dispatch'}</dd>
         <dt>Website / Shopify</dt><dd>Uses the master SKU <span class="mono">${esc(s.sku)}</span> as is</dd>
@@ -620,6 +621,8 @@ function openForm(kind, ctx = {}) {
       <label class="fld"><span>Variant</span><input class="input" name="variant_name" value="${esc(s.variant_name || '')}" maxlength="120" placeholder="60 Capsules" /></label>
       <label class="fld"><span>Category</span><input class="input" name="category" value="${esc(s.category || '')}" maxlength="120" /></label>
       <label class="fld"><span>Unit type</span><input class="input" name="unit_type" value="${esc(s.unit_type || 'bottle')}" maxlength="40" /></label>
+      <label class="fld"><span>HSN code</span><input class="input mono" name="hsn_code" value="${esc(s.hsn_code || '')}" inputmode="numeric" maxlength="8" placeholder="21069099" />
+        <span class="help">GST HSN code, 4 to 8 digits. Used in the accounts' tax report (Orders → Download → Accounts).</span></label>
       <label class="fld"><span>Status</span><select class="select" name="active">${opt('true', 'Active', s.active !== false)}${opt('false', 'Inactive', s.active === false)}</select></label>
       <label class="fld"><span>Inventory</span><select class="select" name="track_inventory">${opt('true', 'Tracked (physical stock)', s.track_inventory !== false)}${opt('false', 'Not tracked', s.track_inventory === false)}</select>
         <span class="help">Tracked SKUs must have stock reserved before a shipment can be dispatched.</span></label>
