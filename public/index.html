@@ -138,9 +138,11 @@
           <div class="pane">
             <div class="table-wrap"><table class="table compact">
               <thead><tr>
-                <th>Caller</th><th class="r" title="Carts where this person saved the last change">Touched</th>
-                <th class="r">Recovered</th><th class="r" title="Recovered ÷ touched">Rate</th>
-                <th class="r" title="Recovered cart value — not verified order revenue">Recovered cart value</th>
+                <th>Caller</th><th class="r" title="Carts this person logged anything on, or saved last">Touched</th>
+                <th class="r" title="Median hours from the cart being abandoned to its first call, over the carts this person called first">To first call</th>
+                <th class="r" title="Carts they touched that are linked to a real Shopify order">Recovered (order)</th><th class="r" title="Recovered (order) / touched">Rate</th>
+                <th class="r" title="Carts they marked Recovered that have no linked order">Marked, no order</th>
+                <th class="r" title="Cart value of the carts linked to an order">Recovered cart value</th>
               </tr></thead>
               <tbody id="callerRows"></tbody>
             </table></div>

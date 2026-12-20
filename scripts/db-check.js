@@ -15152,6 +15152,97 @@ await step('accounts MTR report: invoice no. = order no., line amounts after dis
   return 'Gujarat order: ₹590 − ₹59 = ₹531 incl. 5% GST → 505.71 + GST 25.29 split CGST/SGST (Shopify\'s 28.10 ignored), shipping 40 (38.10 + GST 1.90) on the first line only, invoice no. without "#", HSN 21069099; Maharashtra: ₹200 → 190.48 + IGST 9.52; an order-level ₹50 discount spread ₹30 + ₹20 over its lines; a ₹849 bundle → 3 product rows shared by website price (adding up to the paid ₹819), Pack of 3 × 2 → Total Qty 6; cancelled (in Briyo or only in Shopify) left out; route → Excel in their exact columns; a bad HSN refused';
 });
 
+await step('recovery link: a cart is linked to the Shopify order from its phone (any order phone, +91 or not) placed after it within 7 days, not cancelled; the latest cart before the order gets it, older ones superseded; status never changed; cancelling clears it; dry run writes nothing; first_called_at; Check flag; by-caller stats', async () => {
+  const bad = [];
+  const pool = getPool();
+  const { relinkPhones, phonesOfOrders, planForPhones } = await import('../lib/recovery-link.js');
+  const P = `${TEST_ORDER}-RL`;
+  const C = 'DBCHECK-RL-';
+  const CALLER = 'DBCHECK-RL-CALLER';
+  const cleanup = async () => {
+    await pool.query('DELETE FROM abandoned_carts WHERE cart_id LIKE $1', [`${C}%`]);
+    await purgeTestOrders(P);
+  };
+  await cleanup();
+  const cart = async (tag, phone, hoursAgo, status = 'Not called') => {
+    const { rows: [r] } = await pool.query(`INSERT INTO abandoned_carts (cart_id, phone, abandoned_at, raw_payload, status, total_price)
+      VALUES ($1, $2, now() - make_interval(hours => $3), '{}', $4, 500) RETURNING id`, [`${C}${tag}`, phone, hoursAgo, status]);
+    return Number(r.id);
+  };
+  const order = async (tag, hoursAgo, { phone = null, ship = null, bill = null, cancelled = false } = {}) => {
+    await pool.query(`INSERT INTO orders (channel, source_order_id, source, order_status, order_date, customer_phone, created_by, source_payload)
+      VALUES ('website', $1, 'shopify_sync', 'new', now() - make_interval(hours => $2), $3, $4, $5)`,
+    [`${P}-${tag}`, hoursAgo, phone, ACTOR, JSON.stringify({ shopify: { id: `gid://shopify/Order/${tag}`, legacy_id: String(tag), name: `#RL${tag}`,
+      ship_to: ship ? { phone: ship } : null, ...(bill ? { bill_to: { phone: bill } } : {}), ...(cancelled ? { cancelled_at: new Date().toISOString() } : {}) } })]);
+  };
+  // Phone A: two carts (72 h and 24 h ago), one order 12 h ago with the phone only on the shipping address, +91 form.
+  const a1 = await cart('A1', '9811112222', 72, 'Called – Recovered');
+  const a2 = await cart('A2', '+91 98111-12222', 24);
+  await order(9930001, 12, { ship: '+91 98111 12222' });
+  // Phone B: marked Recovered, no order at all. Phone C: an order 8 days after the cart. Phone D: a cancelled order.
+  const b = await cart('B', '9811113333', 10, 'Called – Recovered');
+  const c = await cart('C', '9811114444', 24 * 9);
+  await order(9930002, 24, { phone: '9811114444' });
+  const d = await cart('D', '9811115555', 30);
+  await order(9930003, 20, { bill: '919811115555', cancelled: true });
+  // Phone E: the order came before the cart.
+  const e = await cart('E', '9811116666', 5);
+  await order(9930004, 6, { phone: '9811116666' });
+  const phones = ['9811112222', '9811113333', '9811114444', '9811115555', '9811116666'];
+  const row = async (id) => (await pool.query('SELECT status, recovered_order_id, recovered_order_name, recovered_at, recovery_superseded_by, recovery_link_source FROM abandoned_carts WHERE id = $1', [id])).rows[0];
+
+  const dry = await relinkPhones(phones, { dryRun: true });
+  if (dry.changes.linked !== 1 || dry.changes.superseded !== 1 || (await row(a2)).recovered_order_id !== null) bad.push(`dry run ${JSON.stringify(dry.changes)}`);
+  const plan = await planForPhones(phones);
+  const flags = Object.fromEntries(plan.map((p) => [Number(p.cart.id), p.flag]));
+  if (!flags[a2] || !flags[b] || !flags[a1] || flags[c] || flags[d] || flags[e]) bad.push(`check flags ${JSON.stringify(flags)}`);
+
+  const r = await relinkPhones(phones);
+  const ra2 = await row(a2); const ra1 = await row(a1);
+  if (ra2.recovered_order_id !== '9930001' || ra2.recovered_order_name !== '#RL9930001' || !ra2.recovered_at || ra2.recovery_link_source !== 'shopify_order' || ra2.status !== 'Not called') bad.push(`linked ${JSON.stringify(ra2)}`);
+  if (ra1.recovered_order_id !== null || Number(ra1.recovery_superseded_by) !== a2 || ra1.status !== 'Called – Recovered') bad.push(`superseded ${JSON.stringify(ra1)}`);
+  for (const [id, why] of [[b, 'no order'], [c, '8 days'], [d, 'cancelled'], [e, 'order before cart']]) if ((await row(id)).recovered_order_id !== null) bad.push(`linked despite ${why}`);
+  const again = await relinkPhones(phones);
+  if (Object.values(again.changes).some(Boolean)) bad.push(`not idempotent ${JSON.stringify(again.changes)}`);
+  // The orders/create path finds the phones from the order gid.
+  const got = await phonesOfOrders(['gid://shopify/Order/9930001']);
+  if (!got.includes('+91 98111 12222')) bad.push(`phones of order ${JSON.stringify(got)}`);
+  // The board: derived field and link.
+  const { carts } = await listCarts({ sinceDays: 0 });
+  const bc = carts.find((x) => Number(x.id) === a2);
+  if (!bc?.order_recovered || carts.find((x) => Number(x.id) === b)?.order_recovered !== false) bad.push('order_recovered');
+
+  // Cancelled later: the link is cleared, and the older cart is no longer superseded.
+  await pool.query(`UPDATE orders SET source_payload = jsonb_set(source_payload, '{shopify,cancelled_at}', to_jsonb(now()::text)) WHERE source_order_id = $1`, [`${P}-9930001`]);
+  const cx = await relinkPhones(phones);
+  const ca2 = await row(a2); const ca1 = await row(a1);
+  if (cx.changes.unlinked !== 2 || ca2.recovered_order_id !== null || ca2.recovery_link_source !== null || ca1.recovery_superseded_by !== null) bad.push(`after cancel ${JSON.stringify(cx.changes)} ${JSON.stringify(ca2)}`);
+
+  // first_called_at: set by the first move off "Not called", never moved after.
+  await updateStatus(a2, { status: 'Called – No answer', updatedBy: CALLER });
+  const f1 = (await pool.query('SELECT first_called_at FROM abandoned_carts WHERE id = $1', [a2])).rows[0].first_called_at;
+  await new Promise((res) => setTimeout(res, 20));
+  await updateStatus(a2, { status: 'Called – Recovered', updatedBy: CALLER });
+  const f2 = (await pool.query('SELECT first_called_at FROM abandoned_carts WHERE id = $1', [a2])).rows[0].first_called_at;
+  if (!f1 || f1.getTime() !== f2?.getTime()) bad.push(`first_called_at ${f1} ${f2}`);
+  // By caller over a date range: touched 1, marked Recovered with no order 1 (the order was cancelled), median ~24 h.
+  const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const weekAgo = new Date(Date.now() + 5.5 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
+  const st = (await statsByCaller(7, { from: weekAgo, to: today })).find((x) => x.caller === CALLER);
+  if (!st || st.touched !== 1 || st.manual_no_order !== 1 || st.recovered_by_order !== 0 || !(st.median_hours_to_first_call >= 23.9 && st.median_hours_to_first_call <= 24.1)) bad.push(`by caller ${JSON.stringify(st)}`);
+
+  // The backfill dry run: read-only transaction, counts only, nothing written.
+  const before = (await pool.query('SELECT count(*)::int AS n FROM abandoned_carts WHERE recovery_linked_at IS NOT NULL')).rows[0].n;
+  await pool.query(`UPDATE orders SET source_payload = source_payload #- '{shopify,cancelled_at}' WHERE source_order_id = $1`, [`${P}-9930001`]);
+  const out = spawnSync(process.execPath, ['scripts/backfill-recovery-links.js', '--dry-run', '--since=2000-01-01', '--report-since=2000-01-01'], { env: { ...process.env, DATABASE_URL: process.env.TEST_DATABASE_URL }, encoding: 'utf8', timeout: 60_000 });
+  const after = (await pool.query('SELECT count(*)::int AS n FROM abandoned_carts WHERE recovery_linked_at IS NOT NULL')).rows[0].n;
+  if (out.status !== 0 || !/dry-run \(nothing written\)/.test(out.stdout) || !/"linked":/.test(out.stdout) || /98111/.test(out.stdout) || before !== after || (await row(a2)).recovered_order_id !== null) bad.push(`backfill dry run ${out.status} ${out.stderr} ${before}/${after}`);
+
+  await cleanup();
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'two carts on one phone + one order 12 h ago (phone on the shipping address, +91 form) → the later cart linked (#RL9930001), the earlier superseded, statuses untouched; no link for: no order, 8 days later, cancelled, order before cart; idempotent; Check flags right; cancelling clears both; first_called_at fixed at the first call; by-caller median 24 h and 1 marked-without-order; backfill --dry-run prints counts and writes nothing';
+});
+
 await step('affiliates admin cleanup', async () => {
   let n = 0;
   for (const actor of [...Object.values(AFN), 'HR admin', 'db-check-overview-commerce', 'db-check-commissions']) {

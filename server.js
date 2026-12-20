@@ -64,6 +64,7 @@ import { createAssets } from './lib/assets.js';
 import { startShopifyOrdersPoll } from './lib/shopify-orders.js';
 import { startAmazonOrdersPoll } from './lib/amazon-orders.js';
 import { receiveOrdersCreate, processWebhookDelivery, startShopifyWebhookSweep } from './lib/shopify-webhooks.js';
+import { startRecoveryLinkJob } from './lib/recovery-link.js';
 import { shopifyConfigured, authMode, apiVersionWarning, getAccessToken } from './lib/shopify.js';
 import {
   SCOPES as SHOPIFY_SCOPES, normaliseShop, installUrl, verifyHmac, exchangeCode,
@@ -149,7 +150,7 @@ const db = {
   update: (id, patch) => (MOCK ? mockUpdateStatus(id, patch) : updateStatus(id, patch)),
   matchOrder: (o) => (MOCK ? mockMatchOrder(o) : matchOrderToCarts(o)),
   reasons: (days) => (MOCK ? mockReasonSummary(days) : reasonSummary(days)),
-  byCaller: (days) => (MOCK ? mockStatsByCaller(days) : statsByCaller(days)),
+  byCaller: (days, range) => (MOCK ? mockStatsByCaller(days) : statsByCaller(days, range)),
   stale: (hours) => (MOCK ? mockStaleCarts(hours) : staleCarts(hours)),
   noteIngest: async () => { if (!MOCK) await recordSystemEvent(LAST_INGEST_KEY); },
   lastIngest: async () => {
@@ -1280,7 +1281,11 @@ app.get('/api/reasons/summary', async (req, res) => {
 app.get('/api/stats/by-caller', requireAdmin, async (req, res) => {
   try {
     const days = Math.max(0, Number.parseInt(req.query.days ?? '7', 10) || 0);
-    res.json({ ok: true, days, callers: await db.byCaller(days) });
+    // Optional date range (YYYY-MM-DD, IST, inclusive) over the cart's abandoned time; else the `days` window.
+    const date = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
+    const from = date(req.query.from); const to = date(req.query.to);
+    if ((req.query.from && !from) || (req.query.to && !to)) return res.status(400).json({ ok: false, error: 'from and to must be YYYY-MM-DD.' });
+    res.json({ ok: true, days, from, to, callers: await db.byCaller(days, { from, to }) });
   } catch (err) { fail(res, err); }
 });
 
@@ -1395,6 +1400,7 @@ app.listen(port, async () => {
   if (!MOCK) startShopifyOrdersPoll();
   if (!MOCK) startAmazonOrdersPoll();
   if (!MOCK) startShopifyWebhookSweep();
+  if (!MOCK && process.env.RECOVERY_LINK_JOB !== 'off') startRecoveryLinkJob();
   if (!MOCK) startStockAlerts();
   if (!MOCK) startFlipkartSync();
   if (!MOCK) startAffiliateAutoReversal();

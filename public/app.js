@@ -46,8 +46,10 @@ const VIEWS = {
   callbacks:  { label: 'Callbacks',       sort: 'callback', match: (c) => st(c) === 'Callback scheduled' },
   mine:       { label: 'My queue',        sort: 'value',    match: (c) => Boolean(ME) && c.assigned_to === ME },
   unassigned: { label: 'Unassigned',      sort: 'value',    match: (c) => !c.assigned_to },
-  recovered:  { label: 'Recovered',       sort: 'recent',   match: (c) => st(c) === 'Called – Recovered' },
+  // Recovered = linked to a real Shopify order (lib/recovery-link.js), not the caller's own outcome.
+  recovered:  { label: 'Recovered',       sort: 'recent',   match: (c) => Boolean(c.order_recovered) },
   lost:       { label: 'Lost',            sort: 'recent',   match: (c) => st(c) === 'Called – Declined' },
+  check:      { label: 'Check',           sort: 'recent',   match: (c) => Boolean(checkOf(c)) },
   all:        { label: 'All',             sort: 'recent',   match: () => true },
 };
 
@@ -405,6 +407,33 @@ function renderMeta() {
     : `${count(shown)} in ${VIEWS[state.view].label.toLowerCase()}${filtered ? ' (filtered)' : ''}, of ${count(state.total)} cart${state.total === 1 ? '' : 's'} from ${label}.`;
 }
 
+/**
+ * The caller's outcome and the real result disagree: marked Recovered with no linked order, or a linked order
+ * on a cart not marked Recovered. Same rule as lib/recovery-link.js checkFlag.
+ */
+function checkOf(c) {
+  const manual = st(c) === 'Called – Recovered';
+  if (manual && !c.order_recovered) return 'Marked Recovered, but no Shopify order from this phone within 7 days of the cart';
+  if (!manual && c.order_recovered) return 'A Shopify order was placed from this phone, but the cart is not marked Recovered';
+  return null;
+}
+const orderName = (c) => c.recovered_order_name || (c.recovered_order_id ? `Order ${c.recovered_order_id}` : '');
+function recoveryTags(c) {
+  let out = '';
+  if (c.order_recovered) {
+    const label = `Recovered (order) ${esc(orderName(c))}`;
+    const title = `Order placed ${c.recovered_at ? esc(dateTime(c.recovered_at)) : ''}`;
+    out += c.recovered_order_url
+      ? `<a class="mini-tag ok" href="${esc(c.recovered_order_url)}" target="_blank" rel="noopener" title="${title} - open in Shopify admin">${label}</a>`
+      : `<span class="mini-tag ok" title="${title}">${label}</span>`;
+  } else if (c.recovery_superseded_by) {
+    out += '<span class="mini-tag neutral" title="A later cart from this phone got the order">Superseded</span>';
+  }
+  const chk = checkOf(c);
+  if (chk) out += `<span class="mini-tag warn" title="${esc(chk)}">Check</span>`;
+  return out;
+}
+
 const flagIcon = (a) => `<span class="flag ${a.kind}" title="${esc(a.text)}">${icon(a.kind === 'bad' ? 'alarm-clock' : 'circle-alert')}</span>`;
 const tagsHtml = (c) => (c.brand_order_count > 0 ? `<span class="mini-tag" title="Has ordered ${c.brand_order_count} time(s) before">Repeat</span>` : '')
   + (isHighRisk(c) ? `<span class="mini-tag warn" title="${esc(c.risk_flag)} of return-to-origin">High RTO</span>` : '');
@@ -431,7 +460,7 @@ function rowHtml(c) {
         + `<div class="cell-sub">${items.length > 1 ? `+${items.length - 1} more · ` : ''}${units} unit${units === 1 ? '' : 's'}${first.pack ? ` · ${esc(first.pack)}` : ''}</div>`
       : `<span class="muted">${c.item_count ? `${c.item_count} items` : '—'}</span>`}</td>
     <td class="r"><div class="cell-main num">${money(c.total_price)}</div>${c.discount_total ? `<div class="cell-sub num">${money(c.discount_total)} off</div>` : ''}</td>
-    <td><button type="button" class="status-btn" data-act="status" aria-haspopup="menu" title="Change outcome">${statusIndicator(c.status)}${icon('chevron-down', 'caret')}</button></td>
+    <td><button type="button" class="status-btn" data-act="status" aria-haspopup="menu" title="Change outcome">${statusIndicator(c.status)}${icon('chevron-down', 'caret')}</button>${recoveryTags(c) ? `<div class="rec-tags">${recoveryTags(c)}</div>` : ''}</td>
     <td>${c.assigned_to_name
       ? `<span class="owner">${esc(c.assigned_to_name)}</span>`
       : `<span class="muted unassigned">Unassigned</span>${ME ? '<button type="button" class="take" data-act="take" title="Assign this cart to me">Take</button>' : ''}`}</td>
@@ -466,7 +495,7 @@ function cardHtml(c) {
       ${a ? flagIcon(a) : ''}
       <button type="button" class="status-btn" data-act="status" aria-haspopup="menu">${statusIndicator(c.status)}${icon('chevron-down', 'caret')}</button>
     </div>
-    <div class="ci-name">${esc(c.customer_name || 'Guest')}${tagsHtml(c)}</div>
+    <div class="ci-name">${esc(c.customer_name || 'Guest')}${tagsHtml(c)}${recoveryTags(c)}</div>
     ${first ? `<div class="ci-items">${esc(first.name)}${items[0].quantity > 1 ? ` ×${items[0].quantity}` : ''}${items.length > 1 ? ` <span class="muted">+${items.length - 1} more</span>` : ''}</div>` : ''}
     ${st(c) === 'Callback scheduled' ? `<div class="ci-follow">${icon('calendar-clock')}${followUp(c)}</div>` : ''}
     ${a ? `<div class="ci-attn ${a.kind}">${esc(a.text)}</div>` : ''}
@@ -566,9 +595,12 @@ async function renderInsights() {
       $('#callerRows').innerHTML = d.callers.length
         ? d.callers.map((c) => `<tr>
             <td><span style="display:inline-flex;align-items:center;gap:8px"><span class="avatar" style="width:24px;height:24px;font-size:10px">${esc(initials(c.caller))}</span>${esc(c.caller)}</span></td>
-            <td class="r num">${count(c.touched)}</td><td class="r num">${count(c.recovered)}</td>
-            <td class="r num">${c.recovery_rate}%</td><td class="r num">${money(c.recovered_value)}</td></tr>`).join('')
-        : '<tr><td colspan="5"><div class="empty-note">Nobody has worked a cart in this range yet.</div></td></tr>';
+            <td class="r num">${count(c.touched)}</td>
+            <td class="r num">${c.median_hours_to_first_call === null || c.median_hours_to_first_call === undefined ? '-' : `${c.median_hours_to_first_call}h`}</td>
+            <td class="r num">${count(c.recovered_by_order ?? c.recovered)}</td><td class="r num">${c.recovery_rate}%</td>
+            <td class="r num">${c.manual_no_order ? `<span class="mini-tag warn" style="margin-left:0">${count(c.manual_no_order)}</span>` : '0'}</td>
+            <td class="r num">${money(c.recovered_value)}</td></tr>`).join('')
+        : '<tr><td colspan="7"><div class="empty-note">Nobody has worked a cart in this range yet.</div></td></tr>';
     } else if (byCallerForbidden) {
       $('#callerPanel').hidden = true;   // not an error: this panel simply is not theirs
     }
@@ -630,6 +662,7 @@ async function saveRow(id, patch) {
       cart.callback_at = data.entry.callback_at ?? null;
       cart.reason_tags = data.entry.reason_tags ?? cart.reason_tags ?? [];
       cart.updated_by = data.entry.updated_by ?? cart.updated_by;
+      if (data.entry.first_called_at) cart.first_called_at = data.entry.first_called_at;
       if ('assigned_to' in data.entry) {
         cart.assigned_to = data.entry.assigned_to;
         cart.assigned_to_name = data.entry.assigned_to_name;
@@ -795,6 +828,13 @@ function renderDrawer(c) {
       <dl class="kv" style="margin-top:10px">
         ${c.drop_stage ? `<dt>Dropped off at</dt><dd>${esc(c.drop_stage)}</dd>` : ''}
         <dt>Abandoned</dt><dd class="num">${esc(dateTime(c.abandoned_at || c.received_at))}</dd>
+        <dt>Order</dt><dd>${c.order_recovered
+          ? (c.recovered_order_url ? `<a href="${esc(c.recovered_order_url)}" target="_blank" rel="noopener">${esc(orderName(c))}</a>` : esc(orderName(c)))
+            + (c.recovered_at ? ` <span class="soft">placed ${esc(dateTime(c.recovered_at))}</span>` : '')
+          : c.recovery_superseded_by ? '<span class="soft">None for this cart: a later cart from this phone got the order</span>'
+          : '<span class="soft">No Shopify order from this phone within 7 days</span>'}</dd>
+        ${checkOf(c) ? `<dt>Check</dt><dd><span class="mini-tag warn" style="margin-left:0">Check</span> ${esc(checkOf(c))}</dd>` : ''}
+        ${c.first_called_at ? `<dt>First called</dt><dd class="num">${esc(dateTime(c.first_called_at))}</dd>` : ''}
       </dl>
     </section>
 
