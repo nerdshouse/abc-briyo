@@ -1499,11 +1499,11 @@ main.page .crumbs > .lucide:first-child { color: var(--mod); }
 }
 .xtag, .mini-tag { margin-left: 6px; }
 .tag .lucide, .xtag .lucide { width: 12px; height: 12px; }
-.tag.ok, .xtag.ok { color: var(--success-text); border-color: var(--success-border); background: var(--success-soft); }
+.tag.ok, .xtag.ok, .mini-tag.ok { color: var(--success-text); border-color: var(--success-border); background: var(--success-soft); }
 .tag.warn, .mini-tag.warn, .xtag.near { color: var(--warning-text); border-color: var(--warning-border); background: var(--warning-soft); }
 .tag.bad, .xtag.expired { color: var(--error-text); border-color: var(--error-border); background: var(--error-soft); }
 .tag.info, .xtag.incoming { color: var(--info-text); border-color: var(--info-border); background: var(--info-soft); }
-.tag.neutral, .xtag.held, .xtag.out { color: var(--text-2); border-color: var(--border); background: var(--surface-2); }
+.tag.neutral, .mini-tag.neutral, .xtag.held, .xtag.out { color: var(--text-2); border-color: var(--border); background: var(--surface-2); }
 /* Unknown expiry is not "near expiry": no date was recorded. Muted, dashed, and it says so. */
 .xtag.unknown { color: var(--warning-text); border-color: var(--warning-border); border-style: dashed; background: var(--surface); }
 .status.none .dot { background: transparent; border: 1px dashed var(--text-3); }
@@ -1533,3 +1533,9 @@ main.page .crumbs > .lucide:first-child { color: var(--mod); }
 .state.compact { padding: 20px 12px; }
 .state.compact .lucide { display: block; margin: 0 auto 6px; width: 18px; height: 18px; }
 .state.loading .lucide { animation: spin 1s linear infinite; }
+
+/* Recovered (order) badge on the call board: a link to the Shopify admin order. */
+a.mini-tag { text-decoration: none; }
+a.mini-tag:hover { text-decoration: underline; }
+.rec-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.rec-tags .mini-tag { margin-left: 0; white-space: normal; line-height: 16px; padding-top: 1px; padding-bottom: 1px; }

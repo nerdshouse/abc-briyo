@@ -378,7 +378,7 @@ const BODIES = {
   support: (s) => `
     <div class="ox-stats c4">
       ${stat('Uncalled', n(s.not_called), { href: '/?mode=tocall' })}
-      ${stat(`Past ${s.sla_hours}h SLA`, n(s.uncalled_past_sla), { href: '/?mode=tocall', tone: s.uncalled_past_sla > 0 ? 'warning' : '' })}
+      ${stat(`Uncalled over ${s.sla_hours}h`, n(s.uncalled_past_sla), { href: '/?mode=tocall', tone: s.uncalled_past_sla > 0 ? 'warning' : '' })}
       ${stat('Callbacks due', n(s.callbacks_due), { href: '/?mode=callbacks', note: 'Today and overdue' })}
       ${stat('Callbacks overdue', n(s.callbacks_overdue), { href: '/?mode=callbacks', tone: s.callbacks_overdue > 0 ? 'critical' : '' })}
     </div>
