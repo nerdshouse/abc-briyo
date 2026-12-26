@@ -10,7 +10,7 @@ import { istInputValue, fromIstInput } from './ui/ist.js';
 import {
   $, $$, esc, money, count, icon, renderIcons, setTimezone, dayKey, dateTime,
   relative, span, statusOf, statusIndicator, followUp, hbars, initials, initShell,
-  setNavCount, STATUS_LABELS, pageSignal, onLeave, onQueryChange, pageFetch,
+  setNavCount, STATUS_LABELS, needsFirstCall, pageSignal, onLeave, onQueryChange, pageFetch,
 } from './ui/components.js';
 
 // Requests belong to this page: cancelled, and never rendered, once it is left.
@@ -43,7 +43,7 @@ const st = (c) => c.status || 'Not called';
  * loaded carts, filtered in the browser — no new query, no new rule.
  */
 const VIEWS = {
-  tocall:     { label: 'To call',         sort: 'value',    match: (c) => st(c) === 'Not called' && !c.already_ordered },
+  tocall:     { label: 'To call',         sort: 'value',    match: needsFirstCall },
   attention:  { label: 'Needs attention', sort: 'recent',   match: (c) => Boolean(attentionOf(c)) },
   callbacks:  { label: 'Callbacks',       sort: 'callback', match: (c) => st(c) === 'Callback scheduled' },
   mine:       { label: 'My queue',        sort: 'value',    match: (c) => Boolean(ME) && c.assigned_to === ME },
@@ -149,7 +149,7 @@ function attentionOf(c) {
     if (diff < -60000) return { kind: 'bad', text: `Callback overdue by ${span(diff)}` };
     return null;
   }
-  if (s === 'Not called' && !c.already_ordered) {
+  if (needsFirstCall(c)) {
     const age = Date.now() - new Date(c.received_at).getTime();
     if (age > SLA_HOURS * 3600000) return { kind: 'warn', text: `Not called for ${span(age)} — past the ${SLA_HOURS}h target` };
   }

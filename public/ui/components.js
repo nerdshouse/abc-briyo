@@ -307,6 +307,9 @@ const STATUS = {
 export const STATUS_LABELS = Object.values(STATUS).map((s) => s.label);
 export const statusOf = (raw) => STATUS[raw || 'Not called'] || { cls: '', label: raw || '—' };
 
+/** Still needs a first call: not called, and no order from this phone just before or after the cart (lib/db.js NEEDS_FIRST_CALL). */
+export const needsFirstCall = (c) => (c.status || 'Not called') === 'Not called' && !c.already_ordered && !c.order_recovered;
+
 export function statusIndicator(raw) {
   const s = statusOf(raw);
   return `<span class="status ${s.cls}" title="${esc(raw || 'Not called')}"><span class="dot"></span>${esc(s.label)}</span>`;

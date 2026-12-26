@@ -11437,7 +11437,7 @@ await step('overview: each member sees only their departments; numbers match the
   const one = async (q) => (await getPool().query(q)).rows[0].n;
   const S = ov.sections; const pool = getPool();
   const cmp = [
-    ['support not called', S.support.not_called, await one("SELECT count(*)::int n FROM abandoned_carts WHERE status = 'Not called' AND prior_order_id IS NULL")],
+    ['support not called', S.support.not_called, await one("SELECT count(*)::int n FROM abandoned_carts WHERE status = 'Not called' AND prior_order_id IS NULL AND recovered_order_id IS NULL")],
     ['hr open jobs', S.hr.open_jobs, await one("SELECT count(*)::int n FROM hr_jobs WHERE status = 'published'")],
     ['hr awaiting review', S.hr.awaiting_review, await one("SELECT count(*)::int n FROM hr_applications WHERE completed_at IS NOT NULL AND status = 'applied'")],
     ['team active', S.team.active, await one('SELECT count(*)::int n FROM allowed_users WHERE active')],
@@ -15243,7 +15243,7 @@ await step('recovery link: a cart is linked to the Shopify order from its phone 
   return 'two carts on one phone + one order 12 h ago (phone on the shipping address, +91 form) → the later cart linked (#RL9930001), the earlier superseded, statuses untouched; no link for: no order, 8 days later, cancelled, order before cart; idempotent; Check flags right; cancelling clears both; first_called_at fixed at the first call; by-caller median 24 h and 1 marked-without-order; backfill --dry-run prints counts and writes nothing';
 });
 
-await step('already ordered: an order minutes before the cart takes it out of To call, its alarms and counts (status untouched); cancelled order puts it back; both new outcomes save through the API', async () => {
+await step('already ordered: an order minutes before the cart, or any time after it (within 7 days), takes it out of To call, its alarms and counts (status untouched); cancelled order puts it back; both new outcomes save through the API', async () => {
   const bad = [];
   const pool = getPool();
   const { relinkPhones } = await import('../lib/recovery-link.js');
@@ -15277,6 +15277,14 @@ await step('already ordered: an order minutes before the cart takes it out of To
   await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE source_order_id = $1`, [`${P}-9940001`]);
   const cx = await relinkPhones(phones);
   if (cx.changes.alreadyOrderedCleared !== 1 || (await row(near)).prior_order_id || (await staleCarts(6)).count - s0.count !== 2) bad.push(`after cancel ${JSON.stringify(cx.changes)}`);
+  // The customer orders by themselves after the cart, before any call: linked, and nobody needs to ring.
+  await order(9940003, '9811117772', 300);
+  const af = await relinkPhones(phones);
+  const f = await row(far); const s2 = await staleCarts(6); const q2 = await actionQueue(6);
+  if (af.changes.linked !== 1 || f.recovered_order_id !== '9940003' || f.status !== 'Not called' || s2.count - s0.count !== 1 || q2.stale - q0.stale !== 1 || q2.unassigned - q0.unassigned !== 1) bad.push(`ordered after ${JSON.stringify([af.changes, f, s2.count - s0.count])}`);
+  await pool.query(`UPDATE orders SET order_status = 'cancelled' WHERE source_order_id = $1`, [`${P}-9940003`]);
+  await relinkPhones(phones);
+  if ((await row(far)).recovered_order_id || (await staleCarts(6)).count - s0.count !== 2) bad.push('ordered after, then cancelled: not back in To call');
   for (const status of ['Called – Already ordered', 'Called – Bought elsewhere']) {
     const r = await internal('adm', 'POST', '/api/status', { id: near, status });
     if (r.status !== 200 || (await row(near)).status !== status) bad.push(`${status}: HTTP ${r.status}`);
@@ -15284,7 +15292,7 @@ await step('already ordered: an order minutes before the cart takes it out of To
   if ((await internal('adm', 'POST', '/api/status', { id: near, status: 'Called – Nonsense' })).status !== 400) bad.push('unknown status accepted');
   await cleanup();
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'order 2 min before → out of To call and the 6h alarm, not a recovery; a day before → still to call; cancelled → back; both outcomes saved, an unknown one refused';
+  return 'order 2 min before → out of To call and the 6h alarm, not a recovery; a day before → still to call; ordered after → out too; cancelled → back; both outcomes saved, an unknown one refused';
 });
 
 await step('affiliates admin cleanup', async () => {
