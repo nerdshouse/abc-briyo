@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { last10, linkCartsToOrders, checkFlag } from '../lib/recovery-link.js';
+import { last10, linkCartsToOrders, checkFlag, priorOrders } from '../lib/recovery-link.js';
 
 const H = 3600000;
 const T0 = new Date('2026-12-10T10:00:00+05:30').getTime();
@@ -80,4 +80,24 @@ test('Check flag: the two disagreements only', () => {
   assert.ok(checkFlag({ status: 'Called – No answer', recovered_order_id: '123' }));
   assert.equal(checkFlag({ status: 'Called – Recovered', recovered_order_id: '123' }), null);
   assert.equal(checkFlag({ status: 'Not called', recovered_order_id: null }), null);
+});
+
+test('already ordered: an order 1 to 15 minutes before the cart, latest first', () => {
+  const m = 1 / 60;
+  const pick = (orders) => priorOrders([cart(1, 0, '+91 98765 43210')], orders).get('1')?.id ?? null;
+  assert.equal(pick([order(100, -1 * m)]), 100);
+  assert.equal(pick([order(100, -15 * m)]), 100);
+  assert.equal(pick([order(100, -16 * m)]), null);
+  assert.equal(pick([order(100, 0)]), null);          // at the same moment it is a recovery link, not a prior order
+  assert.equal(pick([order(100, 1 * m)]), null);
+  assert.equal(pick([order(100, -2 * m, undefined, { cancelled: true })]), null);
+  assert.equal(pick([order(100, -2 * m, ['9000000000'])]), null);
+  assert.equal(pick([order(100, -9 * m), order(101, -2 * m)]), 101);
+});
+
+test('Check flag: Already ordered agrees with an order, Bought elsewhere does not', () => {
+  assert.equal(checkFlag({ status: 'Called – Already ordered', recovered_order_id: '1' }), null);
+  assert.equal(checkFlag({ status: 'Called – Already ordered', recovered_order_id: null }), null);
+  assert.equal(checkFlag({ status: 'Called – Bought elsewhere', recovered_order_id: null }), null);
+  assert.ok(checkFlag({ status: 'Called – Bought elsewhere', recovered_order_id: '1' }));
 });
