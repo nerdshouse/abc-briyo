@@ -357,7 +357,7 @@ function renderOps() {
     op('Contact rate', `${pct(t.worked, t.carts)}%`, 'Carts called ÷ carts received in this period.'),
     op('Median first call', duration(state.overview.medianSecondsToFirstTouch), 'From the cart reaching us to someone first changing its status.'),
     op('Callbacks pending', count(state.callbackTotal), 'Every cart in "Callback scheduled", whatever the date range.'),
-    op('Still open', money(t.open_value), 'Neither recovered nor declined — including carts nobody has called yet.'),
+    op('Still open', money(t.open_value), 'No outcome yet, including carts nobody has called. Customers who had already bought are left out.'),
     op('Lost', money(t.declined_value), 'Cart value where the customer actually said no. Uncalled carts are not counted here.'),
   ].join('');
   $('#opsMeta').textContent = state.days ? `last ${state.days === 1 ? 'day' : `${state.days} days`}` : 'all time';
@@ -721,7 +721,7 @@ async function loadAll({ quiet = false } = {}) {
     syncFilterOptions();
     renderTable();
     const overdue = state.carts.some((c) => c.status === 'Callback scheduled' && c.callback_at && new Date(c.callback_at) < new Date());
-    setNavCount('countToCall', state.carts.filter((c) => (c.status || 'Not called') === 'Not called').length);
+    setNavCount('countToCall', state.carts.filter((c) => (c.status || 'Not called') === 'Not called' && !c.already_ordered).length);
     setNavCount('countCallbacks', state.callbackTotal, { alert: overdue });
   } else {
     $('#cartRows').innerHTML = `<tr><td colspan="10"><div class="empty-note">${esc(carts.reason.message)}</div></td></tr>`;

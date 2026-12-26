@@ -64,7 +64,7 @@ import { createAssets } from './lib/assets.js';
 import { startShopifyOrdersPoll } from './lib/shopify-orders.js';
 import { startAmazonOrdersPoll } from './lib/amazon-orders.js';
 import { receiveOrdersCreate, processWebhookDelivery, startShopifyWebhookSweep } from './lib/shopify-webhooks.js';
-import { startRecoveryLinkJob } from './lib/recovery-link.js';
+import { startRecoveryLinkJob, relinkPhones } from './lib/recovery-link.js';
 import { shopifyConfigured, authMode, apiVersionWarning, getAccessToken } from './lib/shopify.js';
 import {
   SCOPES as SHOPIFY_SCOPES, normaliseShop, installUrl, verifyHmac, exchangeCode,
@@ -126,6 +126,9 @@ const VALID_STATUSES = new Set([
   'Callback scheduled',
   'Called – Recovered',
   'Called – Declined',
+  // They had bought already, so the call won nothing: kept apart from Recovered (and from a no).
+  'Called – Already ordered',
+  'Called – Bought elsewhere',
 ]);
 
 /** Fixed vocabulary — free-text goes in notes, these are for aggregation. */
@@ -225,6 +228,11 @@ app.post('/api/webhook/gokwik/abandoned-cart', async (req, res) => {
     const { id, duplicate } = await db.insert(normalized, stored);
     await db.noteIngest();
     console.log(`Cart ${duplicate ? 'updated' : 'received'}: ${normalized.cartId || '(no id)'} -> row ${id}`);
+    // After responding: an order from this phone minutes earlier means nobody needs to call. Best effort; the
+    // hourly recovery-link job re-checks the same phones.
+    if (!MOCK && normalized.phone) {
+      setImmediate(() => relinkPhones([normalized.phone]).catch((e) => console.error('Order check for a new cart failed (the hourly job will retry):', String(e.message).slice(0, 200))));
+    }
     return res.status(200).json({ ok: true, id, duplicate });
   } catch (err) {
     // Still 200: GoKwik retries on non-2xx and a retry storm is worse. But the

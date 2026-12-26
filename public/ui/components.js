@@ -292,7 +292,7 @@ export function barChart(el, { points, format = count, labelStyle = 'weekday' })
 /* ------------------------------------------------------------------ status */
 
 /**
- * The five internal statuses, in words a reader recognises. Display-only: the
+ * The internal statuses, in words a reader recognises. Display-only: the
  * stored values and the board's vocabulary are unchanged.
  */
 const STATUS = {
@@ -301,6 +301,8 @@ const STATUS = {
   'Callback scheduled': { cls: 'callback', label: 'Callback' },
   'Called – Recovered': { cls: 'recovered', label: 'Recovered' },
   'Called – Declined': { cls: 'lost', label: 'Lost' },
+  'Called – Already ordered': { cls: 'bought', label: 'Already ordered' },
+  'Called – Bought elsewhere': { cls: 'bought', label: 'Bought elsewhere' },
 };
 export const STATUS_LABELS = Object.values(STATUS).map((s) => s.label);
 export const statusOf = (raw) => STATUS[raw || 'Not called'] || { cls: '', label: raw || '—' };

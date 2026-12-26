@@ -22,6 +22,8 @@ const STATUSES = [
   'Callback scheduled',
   'Called – Recovered',
   'Called – Declined',
+  'Called – Already ordered',
+  'Called – Bought elsewhere',
 ];
 
 /** Call-priority ranking for the risk sort. Anything unrecognised sorts last. */
@@ -41,7 +43,7 @@ const st = (c) => c.status || 'Not called';
  * loaded carts, filtered in the browser — no new query, no new rule.
  */
 const VIEWS = {
-  tocall:     { label: 'To call',         sort: 'value',    match: (c) => st(c) === 'Not called' },
+  tocall:     { label: 'To call',         sort: 'value',    match: (c) => st(c) === 'Not called' && !c.already_ordered },
   attention:  { label: 'Needs attention', sort: 'recent',   match: (c) => Boolean(attentionOf(c)) },
   callbacks:  { label: 'Callbacks',       sort: 'callback', match: (c) => st(c) === 'Callback scheduled' },
   mine:       { label: 'My queue',        sort: 'value',    match: (c) => Boolean(ME) && c.assigned_to === ME },
@@ -147,7 +149,7 @@ function attentionOf(c) {
     if (diff < -60000) return { kind: 'bad', text: `Callback overdue by ${span(diff)}` };
     return null;
   }
-  if (s === 'Not called') {
+  if (s === 'Not called' && !c.already_ordered) {
     const age = Date.now() - new Date(c.received_at).getTime();
     if (age > SLA_HOURS * 3600000) return { kind: 'warn', text: `Not called for ${span(age)} — past the ${SLA_HOURS}h target` };
   }
@@ -413,10 +415,13 @@ function renderMeta() {
  */
 function checkOf(c) {
   const manual = st(c) === 'Called – Recovered';
+  if (manual && !c.order_recovered && c.already_ordered) return `Marked Recovered, but ${priorName(c)} was placed before this cart: use Already ordered`;
   if (manual && !c.order_recovered) return 'Marked Recovered, but no Shopify order from this phone within 7 days of the cart';
-  if (!manual && c.order_recovered) return 'A Shopify order was placed from this phone, but the cart is not marked Recovered';
+  // "Already ordered" agrees with an order: they bought by themselves before the call.
+  if (!manual && c.order_recovered && st(c) !== 'Called – Already ordered') return 'A Shopify order was placed from this phone, but the cart is not marked Recovered';
   return null;
 }
+const priorName = (c) => c.prior_order_name || `Order ${c.prior_order_id}`;
 const orderName = (c) => c.recovered_order_name || (c.recovered_order_id ? `Order ${c.recovered_order_id}` : '');
 function recoveryTags(c) {
   let out = '';
@@ -428,6 +433,13 @@ function recoveryTags(c) {
       : `<span class="mini-tag ok" title="${title}">${label}</span>`;
   } else if (c.recovery_superseded_by) {
     out += '<span class="mini-tag neutral" title="A later cart from this phone got the order">Superseded</span>';
+  }
+  if (c.already_ordered) {
+    const title = `Ordered ${esc(dateTime(c.prior_order_at))}, just before this cart. No call needed`;
+    const label = `Ordered before cart ${esc(priorName(c))}`;
+    out += c.prior_order_url
+      ? `<a class="mini-tag neutral" href="${esc(c.prior_order_url)}" target="_blank" rel="noopener" title="${title} - open in Shopify admin">${label}</a>`
+      : `<span class="mini-tag neutral" title="${title}">${label}</span>`;
   }
   const chk = checkOf(c);
   if (chk) out += `<span class="mini-tag warn" title="${esc(chk)}">Check</span>`;
@@ -832,7 +844,8 @@ function renderDrawer(c) {
           ? (c.recovered_order_url ? `<a href="${esc(c.recovered_order_url)}" target="_blank" rel="noopener">${esc(orderName(c))}</a>` : esc(orderName(c)))
             + (c.recovered_at ? ` <span class="soft">placed ${esc(dateTime(c.recovered_at))}</span>` : '')
           : c.recovery_superseded_by ? '<span class="soft">None for this cart: a later cart from this phone got the order</span>'
-          : '<span class="soft">No Shopify order from this phone within 7 days</span>'}</dd>
+          : '<span class="soft">No Shopify order from this phone in the 7 days after the cart</span>'}</dd>
+        ${c.already_ordered ? `<dt>Before cart</dt><dd>${esc(priorName(c))} <span class="soft">placed ${esc(dateTime(c.prior_order_at))}, so no call is needed</span></dd>` : ''}
         ${checkOf(c) ? `<dt>Check</dt><dd><span class="mini-tag warn" style="margin-left:0">Check</span> ${esc(checkOf(c))}</dd>` : ''}
         ${c.first_called_at ? `<dt>First called</dt><dd class="num">${esc(dateTime(c.first_called_at))}</dd>` : ''}
       </dl>

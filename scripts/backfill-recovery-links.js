@@ -53,7 +53,9 @@ try {
     flagged: count(report, (p) => p.flag),
     flagged_marked_no_order: count(report, (p) => p.cart.status === RECOVERED_STATUS && !p.linkedOrder),
     flagged_order_not_marked: count(report, (p) => p.cart.status !== RECOVERED_STATUS && p.linkedOrder),
-    changes_since_backfill_date: plan.reduce((acc, p) => { if (p.kind) acc[p.kind] = (acc[p.kind] || 0) + 1; return acc; }, {}),
+    already_ordered: count(report, (p) => p.prior),
+    already_ordered_leaving_to_call: count(plan, (p) => p.priorKind === 'alreadyOrdered' && p.cart.status === 'Not called'),
+    changes_since_backfill_date: plan.reduce((acc, p) => { for (const k of [p.kind, p.priorKind]) if (k) acc[k] = (acc[k] || 0) + 1; return acc; }, {}),
   };
   // Carts marked Recovered with no usable phone cannot be linked: they are flagged too.
   const noPhone = all.manual - count(report, (p) => p.cart.status === RECOVERED_STATUS);
