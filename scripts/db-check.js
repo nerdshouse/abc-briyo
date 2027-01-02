@@ -9128,6 +9128,103 @@ await step('shopify orders: Shiprocket fulfilments (briyosupplements.shiprocket.
   return 'Shiprocket-only order → new Shiprocket shipment, courier Blue Dart from "Blue Dart Surface", FEFO reserved and 2 deducted; typed + dispatched same AWB → linked, deducted once; "India Post-Business Parcel Prepaid_" → India Post; delivered → order completed; re-sync idempotent; page names Shiprocket; bulk dispatch refuses it';
 });
 
+await step('Shiprocket tracking: failed attempts with reasons and RTO come straight from Shiprocket - NDR list, out again leaves it, failed again returns, RTO moves the status once, back at the warehouse asks for the stock until the return is recorded; rebooked AWB, unknown AWB, delivered and short stock handled', async () => {
+  const bad = [];
+  const { syncShiprocketTracking, shiprocketStatus } = await import('../lib/courier-tracking.js');
+  const pool = getPool();
+  const A = (await createSku({ sku: `${TS}-NDR-A`, product_name: 'NDR test product' }, { actor: ACTOR })).id;
+  await receiveInventory({ sku_id: A, batch_number: 'NDR-1', expiry_date: dayOffset(300), quantity: 20, request_id: rid() }, { actor: ACTOR });
+  const courier = (await listCouriers()).find((c) => c.name === 'Blue Dart');
+  const N = String(Date.now()).slice(-9);
+  const mk = async (key, i, { provider = 'shiprocket', display = 'ATTEMPTED_DELIVERY', qty = 1, leave = true } = {}) => {
+    const src = `${TEST_ORDER}-NDR-${key}`; const awb = `NDR${N}${i}`;
+    const oid = await createOrder({ ...R('website'), channel: 'website', source_order_id: src, order_date: NOW(), order_value: 343 }, { actor: ACTOR });
+    await addManualOrderLine(oid, { sku_id: A, quantity: qty }, { actor: ACTOR });
+    // The order's own shipment (createOrder made it) becomes the courier's parcel.
+    const { rows: [s] } = await pool.query(
+      `UPDATE order_shipments SET shipment_status = 'packed', courier_partner_id = $2, tracking_id = $3, external_source = 'shopify', external_provider = $4,
+         external_fulfillment_id = $5, external_display_status = $6 WHERE order_id = $1 RETURNING id`, [oid, courier.id, awb, provider, `gid://shopify/Fulfillment/66${N}${i}`, display]);
+    if (leave) {
+      const { autoReserveShipmentStockTx } = await import('../lib/inventory.js');
+      const c = await pool.connect();
+      try { await c.query('BEGIN'); await autoReserveShipmentStockTx(c, s.id, { actor: ACTOR }); await c.query('COMMIT'); } finally { c.release(); }
+      await updateShipment(oid, Number(s.id), { shipment_status: 'in_transit' }, { actor: ACTOR, version: (await orderShipments(oid))[0].version });
+    }
+    return { oid, sid: Number(s.id), awb, src };
+  };
+  const tell = {};   // what the fake Shiprocket answers, by AWB
+  const asked = [];
+  const client = { trackAwbs: async (awbs) => { asked.push(...awbs); return new Map(awbs.filter((a) => tell[a]).map((a) => [a, tell[a]])); } };
+  const scan = (date, activity, id) => ({ date, activity, 'sr-status': String(id), 'sr-status-label': 'X' });
+  const td = (status, scans, head = {}) => ({ shipment_status: status, shipment_track: [head], shipment_track_activities: scans });
+  const a = await mk('A', 1); const unknown = await mk('UNK', 2); const ok = await mk('OK', 3, { display: 'IN_TRANSIT' });
+  const short = await mk('SHORT', 4, { display: 'IN_TRANSIT', qty: 500, leave: false }); const bwa = await mk('BWA', 5, { provider: 'bwa', display: 'NOT_DELIVERED', leave: false });
+  const all = [a, unknown, ok, short, bwa];
+  const run = async () => { asked.length = 0; return syncShiprocketTracking({ client, shipmentIds: all.map((x) => x.sid) }); };
+  const ship = async (x) => (await orderShipments(x.oid))[0];
+  const inView = async (view) => (await listOrders({ view, q: `${TEST_ORDER}-NDR-` })).orders.map((o) => o.source_order_id.split('-').pop()).join();
+  const events = async (x, type) => (await orderEvents(x.oid)).filter((e) => e.event_type === type);
+
+  // Before Shiprocket is asked, the list falls back to what Shopify last got (Buy with Amazon included).
+  if ((await inView('ndr')).split(',').sort().join() !== 'A,BWA,UNK') bad.push(`fallback ${await inView('ndr')}`);
+  const day1 = scan('2026-12-29 12:02:30', 'Pending - Consignee Unavailable', 21);
+  const day2 = scan('2026-12-30 13:04:20', 'COLLECTABLE AMOUNT NOT READY', 21);
+  tell[a.awb] = td(21, [day1]);
+  tell[ok.awb] = td(21, [scan('2026-12-31 10:00:00', 'CONSIGNEE REFUSED TO ACCEPT', 21), scan('2026-12-31 09:59:00', 'OTP Validation Successful', 21)]);
+  tell[short.awb] = td(18, [scan('2026-12-28 10:00:00', 'SHIPMENT OUTSCANNED TO NETWORK', 18)]);
+  const r1 = await run();
+  if (r1.parcels !== 4 || r1.answered !== 3 || r1.unknown !== 1 || r1.ndrs !== 2 || r1.held !== 1 || r1.errors || asked.includes(bwa.awb)) bad.push(`run 1 ${JSON.stringify(r1)}`);
+  let s = await ship(a);
+  if (s.ndr_attempts !== 1 || s.ndr_reason !== 'Customer not available' || s.shipment_status !== 'in_transit' || (await events(a, 'delivery_attempt_failed')).length !== 1) bad.push(`attempt 1 ${JSON.stringify([s.ndr_attempts, s.ndr_reason, s.shipment_status])}`);
+  // OK's failure never reached Shopify: it is in the list now, latest failed attempt first.
+  if (!(await inView('ndr')).startsWith('OK,A,')) bad.push(`ndr order ${await inView('ndr')}`);
+  const sh = await ship(short);
+  if (sh.shipment_status !== 'packed' || (await events(short, 'courier_update_to_check')).length !== 1) bad.push(`short ${sh.shipment_status}`);
+  // The same answer again changes nothing and logs nothing.
+  const r1b = await run();
+  if (r1b.ndrs || r1b.rto || (await events(a, 'delivery_attempt_failed')).length !== 1 || (await events(short, 'courier_update_to_check')).length !== 1 || (await ship(a)).version !== s.version) bad.push(`repeat ${JSON.stringify(r1b)}`);
+
+  // Out again: nothing to do, so it leaves the list. Failed again: back, with the new reason and the count.
+  tell[a.awb] = td(17, [day1, scan('2026-12-30 09:00:00', 'SHIPMENT OUTSCAN', 17)]);
+  await run();
+  if ((await inView('ndr')).split(',').includes('A') || (await ship(a)).shipment_status !== 'out_for_delivery') bad.push(`out again ${await inView('ndr')} ${(await ship(a)).shipment_status}`);
+  tell[a.awb] = td(21, [day2, day1]);
+  await run();
+  s = await ship(a);
+  if (s.ndr_attempts !== 2 || s.ndr_reason !== 'Cash not ready' || s.shipment_status !== 'out_for_delivery' || (await events(a, 'delivery_attempt_failed')).length !== 2) bad.push(`attempt 2 ${JSON.stringify([s.ndr_attempts, s.ndr_reason, s.shipment_status])}`);
+
+  // RTO: the status follows, stock is not added back, and the parcel is still followed until it is back.
+  const led = await ledgerSum(A);
+  tell[a.awb] = td(46, [scan('2027-01-01 08:00:00', 'RTO In Transit', 46), day2, day1]);
+  tell[ok.awb] = td(7, [scan('2027-01-01 15:00:00', 'Delivered', 7)], { delivered_date: '2027-01-01 15:00:00' });
+  const r2 = await run();
+  if (r2.rto !== 1 || r2.delivered !== 1 || (await ship(a)).shipment_status !== 'rto' || (await inView('ndr')).split(',').sort().join() !== 'BWA,UNK' || await inView('rto_back')) bad.push(`rto ${JSON.stringify(r2)} ${await inView('ndr')}`);
+  const dl = await ship(ok);
+  if (dl.shipment_status !== 'delivered' || new Date(dl.delivered_at).toISOString() !== '2027-01-01T09:30:00.000Z' || (await getOrder(ok.oid)).order_status !== 'completed') bad.push(`delivered ${dl.shipment_status} ${dl.delivered_at}`);
+  tell[a.awb] = td(10, [scan('2027-01-02 11:00:00', 'RTO - RETURN Accepted', 10), day2, day1], { rto_delivered_date: '2027-01-02 11:00:00' });
+  await run();
+  if (await inView('rto_back') !== 'A' || await ledgerSum(A) !== led || (await events(a, 'rto_received_back')).length !== 1) bad.push(`back ${await inView('rto_back')}`);
+  await run();
+  if (asked.includes(a.awb) || asked.includes(ok.awb) || !asked.includes(unknown.awb)) bad.push(`still asked ${asked}`);
+  const vc = (await listOrders({})).viewCounts;
+  if (vc.ndr < 2 || vc.rto_back < 1) bad.push(`counts ${vc.ndr} ${vc.rto_back}`);
+  // Recording the return takes it off the list.
+  await pool.query(`INSERT INTO order_events (order_id, event_type, actor, metadata) VALUES ($1, 'stock_returned', $2, '{}')`, [a.oid, ACTOR]);
+  if (await inView('rto_back')) bad.push('still asks for stock after the return');
+
+  // Rebooked under a new AWB: the old answer no longer counts, and Shiprocket is asked about the new one.
+  await pool.query(`UPDATE order_shipments SET tracking_id = tracking_id || 'R', external_display_status = 'IN_TRANSIT' WHERE id = $1`, [unknown.sid]);
+  tell[`${unknown.awb}R`] = td(21, [day2]);
+  await run();
+  if ((await ship(unknown)).ndr_attempts !== 1) bad.push('rebooked AWB not read');
+  await pool.query(`UPDATE order_shipments SET tracking_id = tracking_id || '2' WHERE id = $1`, [unknown.sid]);
+  if (await inView('ndr') !== 'BWA') bad.push(`old AWB still counts: ${await inView('ndr')}`);
+  const st = await shiprocketStatus();
+  if (st.connected !== false || st.late) bad.push(`status ${JSON.stringify(st)}`);
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'Shopify fallback incl. Buy with Amazon; attempts counted by day with plain reasons; out again → off the list, failed again → back; RTO → status rto, stock untouched, listed when back until the return is recorded; delivered at the courier time completes the order; short stock held and logged once; ended parcels not asked again; rebooked AWB starts again';
+});
+
 await step('shopify orders: a Delta Velocity parcel whose first update is attempted delivery has left — with stock it moves to In transit (FEFO reserved and deducted) and still shows delivery attempted; short of stock it stays Packed for checking', async () => {
   const bad = [];
   const ful = (n, display) => ({ id: `gid://shopify/Fulfillment/${SH_NUM}${n}1`, name: `#${n}-F1`, status: 'SUCCESS', displayStatus: display,
@@ -11446,6 +11543,7 @@ await step('overview: each member sees only their departments; numbers match the
   const meta = (await internal('adm', 'GET', '/api/orders/meta')).body;
   // Failed equals the Orders view; the others are app shipment work only (see the next step).
   cmp.push(['logistics failed', S.logistics.failed, meta.viewCounts.failed]);
+  cmp.push(['logistics ndr', S.logistics.ndr, meta.viewCounts.ndr], ['logistics rto back', S.logistics.rto_back, meta.viewCounts.rto_back]);
   cmp.push(['logistics awaiting dispatch', S.logistics.awaiting_dispatch, meta.viewCounts.awaiting_dispatch]);
   for (const k of ['in_transit', 'delivered']) if (!(S.logistics[k] <= meta.viewCounts[k])) bad.push(`logistics ${k} above its Orders view`);
   if ('without_shipment' in S.logistics || 'pending_dispatch' in S.logistics) bad.push('old logistics keys still returned');

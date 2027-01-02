@@ -48,6 +48,7 @@ import { router as marketingRouter } from './lib/marketing-routes.js';
 import { router as ordersRouter, courierRouter, destinationRouter } from './lib/orders-routes.js';
 import { startStockAlerts } from './lib/stock-alerts.js';
 import { startFlipkartSync } from './lib/flipkart-sync.js';
+import { startShiprocketTracking } from './lib/courier-tracking.js';
 import { purchaseOrderPrintHtml } from './lib/po-print.js';
 import { router as inventoryRouter } from './lib/inventory-routes.js';
 import { router as customerPoRouter } from './lib/customer-pos-routes.js';
@@ -1411,6 +1412,7 @@ app.listen(port, async () => {
   if (!MOCK && process.env.RECOVERY_LINK_JOB !== 'off') startRecoveryLinkJob();
   if (!MOCK) startStockAlerts();
   if (!MOCK) startFlipkartSync();
+  if (!MOCK) startShiprocketTracking();
   if (!MOCK) startAffiliateAutoReversal();
   if (!MOCK) startOrderAutoComplete();
 });

@@ -280,10 +280,25 @@ function renderHead(data) {
     + (data.withoutValue && data.total ? ` · ${count(data.withoutValue)} without a value` : '');
   $('#resultNote').textContent = anyFilter()
     ? `Showing ${count(state.orders.length)} of ${count(data.total)} matching the filters`
-    : `Showing ${count(state.orders.length)} of ${count(data.total)}, newest order date first`;
+    : `Showing ${count(state.orders.length)} of ${count(data.total)}, ${{ ndr: 'latest failed attempt first', rto_back: 'latest back first' }[state.view] || 'newest order date first'}`;
+  if (['ndr', 'rto_back'].includes(state.view)) showShiprocketCheck();
   $('#fclear').hidden = !anyFilter();
   syncMoreFilters();
   $('#more').hidden = state.orders.length >= data.total;
+}
+
+/** On the NDR and RTO lists: when Shiprocket was last checked, and a clear warning when it is not connected or has stopped. */
+async function showShiprocketCheck() {
+  const view = state.view;
+  const s = await api('/api/orders/shiprocket/status').catch(() => null);
+  if (!s || state.view !== view) return;
+  const at = s.last_sync && dateTime(s.last_sync.at);
+  const text = !s.connected ? 'Shiprocket is not connected: reasons, repeat attempts and RTO are missing, and this list may be out of date.'
+    : s.late || s.last_error ? `Shiprocket check is failing${at ? `, last worked ${at}` : ''}: this list may be out of date.`
+      : at ? `Checked with Shiprocket ${at}.` : 'The first Shiprocket check has not finished yet.';
+  const note = $('#resultNote');
+  note.querySelector('.sr-check')?.remove();
+  note.insertAdjacentHTML('beforeend', ` <span class="sr-check${s.connected && !s.late && !s.last_error ? '' : ' mini-tag warn'}">${esc(text)}</span>`);
 }
 
 const anyFilter = () => FILTER_KEYS.some((k) => state.f[k]);
@@ -326,6 +341,20 @@ function trackingCell(o) {
     : `<span class="mono">${esc(o.tracking_id)}</span>`) + more;
 }
 
+/* What Shiprocket says about the parcel (lib/courier-tracking.js): failed attempts with the reason, and RTO. */
+const NDR_IDS = new Set([21, 77]);
+const tracked = (s) => Boolean(s.track_status_id && s.track_awb === s.tracking_id);
+const attemptsText = (s) => (s.ndr_attempts ? `${s.ndr_attempts} failed ${s.ndr_attempts === 1 ? 'attempt' : 'attempts'}` : 'Delivery failed');
+const isNdr = (s) => tracked(s) && NDR_IDS.has(s.track_status_id) && !['delivered', 'delivery_failed', 'rto', 'cancelled'].includes(s.shipment_status);
+/** One line under the shipment status: why delivery failed, or where an RTO is. Empty when there is nothing to say. */
+function courierLine(o) {
+  let t = '';
+  if (isNdr(o)) t = [attemptsText(o), o.ndr_reason, o.ndr_last_at && day(o.ndr_last_at)].filter(Boolean).join(' · ');
+  else if (tracked(o) && o.shipment_status === 'rto') t = o.rto_received_at ? `Back with us · ${day(o.rto_received_at)}` : o.track_status;
+  else if (state.view === 'ndr') t = 'Delivery failed · reason not available';
+  return t ? `<span class="cell-sub" title="${esc(t)}">${esc(t)}</span>` : '';
+}
+
 /** Compact proof summary: dispatch photo count and whether the tax invoice is in. */
 function proofCell(o) {
   const photos = o.dispatch_image_count
@@ -357,7 +386,7 @@ function renderRows() {
       <td><span class="cell-main chan">${esc(channelOf(o))}</span>${o.destination_name
         ? `<span class="cell-sub muted" title="${esc(o.destination_name)}">${esc(o.destination_name)}</span>`
         : o.dispatch_type ? `<span class="cell-sub muted">${esc(typeLabel(o.dispatch_type))}</span>` : ''}</td>
-      <td>${shipIndicator(o)}${o.shipment_id ? `<span class="cell-sub ship-sub">${o.courier_name ? esc(o.courier_name) : 'No courier'}${o.tracking_id ? ` · ${trackingCell(o)}` : ' · no AWB yet'}</span>` : ''}</td>
+      <td>${shipIndicator(o)}${o.shipment_id ? `<span class="cell-sub ship-sub">${o.courier_name ? esc(o.courier_name) : 'No courier'}${o.tracking_id ? ` · ${trackingCell(o)}` : ' · no AWB yet'}</span>${courierLine(o)}` : ''}</td>
       <td>${proofCell(o)}</td>
       <td class="num"${o.order_date ? '' : ' title="No order date — shown by when it was entered"'}>${esc(day(o.order_date))}</td>
       <td class="r num col-amt">${o.order_value === null || o.order_value === undefined ? '<span class="muted-cell" title="No value entered">—</span>' : esc(amount(o.order_value))}${payText(o) ? `<span class="cell-sub pay-sub" title="${esc(payTitle(o))}">${esc(payText(o))}</span>` : ''}</td>
@@ -371,6 +400,7 @@ function renderRows() {
       ${isMarketplace(o.channel) ? `<div class="oi-sub oi-items">${itemLines(o, { max: 3 })}</div>` : ''}
       ${o.destination_name ? `<div class="oi-sub">${icon('map-pin')} ${esc(o.destination_name)}</div>` : ''}
       <div class="oi-sub">${o.tracking_id ? `${esc(o.courier_name || '')} · <span class="mono">${esc(o.tracking_id)}</span>` : o.shipment_id ? 'No courier / AWB yet' : 'Not in a shipment yet'}</div>
+      ${o.shipment_id && courierLine(o) ? `<div class="oi-sub">${courierLine(o)}</div>` : ''}
       <div class="oi-stat"><span class="soft" style="font-size:12.5px">${esc(day(o.order_date))}</span>
         ${proofCell(o)}
         ${o.order_value !== null ? `<span class="soft" style="font-size:12.5px">${esc(amount(o.order_value))}${payText(o) ? ` · ${esc(payText(o))}` : ''}</span>` : ''}</div>
@@ -655,7 +685,8 @@ function renderDrawer() {
       ${shipments.length > 1 ? `<div class="ship-tabs" role="tablist" aria-label="Shipments">${shipments.map((x, i) => `
         <button type="button" role="tab" class="pill${x.id === ship.id ? ' on' : ''}" data-ship="${x.id}" aria-selected="${x.id === ship.id}">
           ${i + 1} · ${esc(x.tracking_id || 'no AWB')}</button>`).join('')}</div>` : ''}
-      ${externalBanner(ship)}
+      ${externalBanner(tracked(ship) && ship.courier_check === 'delivery_attempted' ? { ...ship, courier_check: null } : ship)}
+      ${trackingBanner(ship)}
       ${!canEdit() ? `<dl class="kv">
         <dt>Courier</dt><dd>${esc(courier?.name || '—')}</dd>
         <dt>AWB / Tracking ID</dt><dd class="mono">${esc(ship.tracking_id || '—')}</dd>
@@ -708,6 +739,21 @@ function externalBanner(ship) {
   const check = COURIER_CHECK[ship.courier_check];
   return `<div class="banner" style="margin:8px 0">Booked through <b>${esc(AGGREGATOR_NAME[ship.external_provider] || 'the aggregator')}</b> — courier, AWB and tracking link from Shopify${state}. It updates on each Shopify sync; when the courier picks it up, stock is reserved by earliest expiry (unless batches were confirmed) and deducted.</div>`
     + (check ? `<div class="banner mock" role="status" style="margin:8px 0"><b>Courier update to check.</b> ${esc(check)}</div>` : '');
+}
+
+/** What Shiprocket itself last said: status, failed attempts with the courier's own words, and what to do next. */
+function trackingBanner(ship) {
+  if (!tracked(ship)) return '';
+  const ndr = isNdr(ship);
+  const back = ship.shipment_status === 'rto' && ship.rto_received_at;
+  const facts = [`<b>${esc(ship.track_status)}</b>${ship.track_status_at ? ` (${esc(dateTime(ship.track_status_at))})` : ''}`];
+  if (ship.ndr_last_at) {
+    facts.push(`${esc(attemptsText(ship))}, last on ${esc(dateTime(ship.ndr_last_at))}: <b>${esc(ship.ndr_reason || 'no reason given')}</b>`
+      + (ship.ndr_remark && ship.ndr_remark !== ship.ndr_reason ? ` <span class="soft">(courier wrote: ${esc(ship.ndr_remark)})</span>` : ''));
+  }
+  const todo = ndr ? 'Call the customer, then ask for a re-attempt or a return in Shiprocket. It goes back by itself if nobody replies in time.'
+    : back ? 'The parcel is back. Check it and record the return below, so its stock is added again.' : '';
+  return `<div class="banner${ndr || back ? ' mock' : ''}"${ndr || back ? ' role="status"' : ''} style="margin:8px 0">Shiprocket: ${facts.join('. ')}.${todo ? ` ${esc(todo)}` : ''}</div>`;
 }
 
 /** Channels whose orders carry Briyo's own master SKU codes. Every other channel is a marketplace. */
@@ -1128,6 +1174,8 @@ function describeEvent(e) {
       const tone = to === 'delivered' ? 'good' : ['delivery_failed', 'rto', 'cancelled'].includes(to) ? 'bad' : 'info';
       return ['truck', tone, `Shipment ${esc(label(ch.shipment_status?.from))} → <b>${esc(label(to))}</b>`];
     }
+    case 'delivery_attempt_failed': return ['phone-missed', 'bad', `Delivery failed${md.attempts ? ` · attempt ${esc(md.attempts)}` : ''} · <b>${esc(md.reason || 'no reason given')}</b>${md.at ? ` · ${esc(dateTime(md.at))}` : ''}`];
+    case 'rto_received_back': return ['undo-2', 'warn', `RTO parcel delivered back to us${md.at ? ` · ${esc(dateTime(md.at))}` : ''}`];
     case 'courier_changed': return ['building-2', '', `Courier: ${changeList(ch)}`];
     case 'tracking_changed': return ['scan-barcode', '', `Tracking: ${changeList(ch)}`];
     case 'shipment_dates_changed': return ['calendar', '', `Dates: ${changeList(ch)}`];
