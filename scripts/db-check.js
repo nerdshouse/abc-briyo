@@ -23,7 +23,7 @@ import {
   trackingUrlFor, purgeTestOrders, zonedToUtc, listDestinations, saveDestination, DISPATCH_TYPES,
   shipmentMembers, sharedShipmentOf, attachToShipment, detachFromShipment, attachableOrders, createShipmentForOrders,
   addManualOrderLine, updateManualOrderLine, removeManualOrderLine, manualLineSkuOptions, matchManualOrderLine,
-  matchImportedLine, unmatchImportedLine,
+  matchImportedLine, unmatchImportedLine, inTransaction,
 } from '../lib/orders.js';
 import { saveUploadedDocument, router as ordersRouterForTest, destinationRouter as destinationRouterForTest } from '../lib/orders-routes.js';
 import { planAmazon, readTable, previewAmazonImport, commitAmazonImport } from '../lib/amazon-import.js';
@@ -71,7 +71,7 @@ import { receiveOrdersCreate, processWebhookDelivery, processPendingWebhooks, ve
 import { startIncrementalSync, shopifySyncStatus, cancelShopifySync, syncBusy, startFullHistorySync, fullHistoryStatus, grantedAccessScopes, hasReadAllOrders, _resetScopeCache, assertNoSyncRunning } from '../lib/shopify-orders.js';
 import { createAmazonClient, amazonConfig, amazonConfigured, redact, ENDPOINTS, ORDERS_API_VERSION, LWA_TOKEN_URL, SEARCH_ORDERS_RATE } from '../lib/amazon-spapi.js';
 import { mapAmazonOrder, runAmazonSync, startAmazonIncrementalSync, amazonSyncStatus, amazonSyncBusy, assertNoAmazonSyncRunning, sharedAmazonClient, _setSharedAmazonClientForTest } from '../lib/amazon-orders.js';
-import { runShopifySync, mapShopifyOrder, shopifyPaymentMethod, shopifyPaymentStatus, shopifyOrdersStatus, pollShopifyOrdersOnce, ordersPollMinutes } from '../lib/shopify-orders.js';
+import { runShopifySync, mapShopifyOrder, shopifyPaymentMethod, shopifyPaymentStatus, shopifyOrdersStatus, pollShopifyOrdersOnce, ordersPollMinutes, followShopifyCancellations } from '../lib/shopify-orders.js';
 import { ensureOrderFinancialSnapshotSchema, financialSnapshotFrom, recordFinancialSnapshot, addAmounts, FINANCIAL_TABLES } from '../lib/order-financial-snapshots.js';
 import { SHOPIFY_MAX_QUERY_COST, SHOPIFY_ORDER_QUERIES, LIMITS as SHOPIFY_LIMITS, shopifyOrderQuery, estimateShopifyOrderQueryCost } from '../lib/shopify-order-queries.js';
 import { istDateTime, istDate, istTime, istDayKey as uiIstDayKey } from '../public/ui/ist.js';
@@ -6142,12 +6142,12 @@ await step('shopify orders: changes — safe commercial updates, team payment ke
   if (byGid(rows, 123).order_status !== 'cancelled') bad.push('unshipped cancellation not applied');
   if ((await shOps()).movements !== moves) bad.push('stock moved');
   const ev = async (n) => (await getPool().query(`SELECT metadata->>'kind' k FROM order_events WHERE order_id = $1 AND event_type = 'shopify_sync_conflict'`, [byGid(rows, n).id])).rows.map((x) => x.k).sort();
-  if ((await ev(121)).join() !== 'cancelled_with_shipment,lines_locked' || (await ev(122)).join() !== 'lines_locked') bad.push(`conflict events ${await ev(121)} / ${await ev(122)}`);
+  if ((await ev(121)).join() !== 'cancelled_after_dispatch,lines_locked' || (await ev(122)).join() !== 'lines_locked') bad.push(`conflict events ${await ev(121)} / ${await ev(122)}`);
   // The same conflict is not re-logged on every sync.
   await runShopifySync({ window: { mode: 'incremental' }, dryRun: false, gql, actor: SH_ACTOR });
   if ((await ev(121)).length !== 2) bad.push('conflict re-logged');
   if (bad.length) throw new Error(bad.join(' | '));
-  return 'name/value updated; team-marked "paid" kept over Shopify "pending"; reserved (31) and dispatched (30) lines unchanged → lines_locked; Shopify cancel of dispatched 30 → conflict, of unshipped 32 → cancelled; no stock moved; conflicts logged once';
+  return 'name/value updated; team-marked "paid" kept over Shopify "pending"; reserved (31) and dispatched (30) lines unchanged → lines_locked; Shopify cancel of dispatched 30 → cancelled_after_dispatch conflict, of unshipped 32 → cancelled; no stock moved; conflicts logged once';
 });
 
 await step('shopify orders: locked order keeps its value — Shopify total change is one value_locked conflict, never duplicated by later polls', async () => {
@@ -6200,6 +6200,95 @@ await step('shopify orders: locked order keeps its value — Shopify total chang
   if (Number(byGid(await shOrders(), 160).order_value) !== 1299) bad.push('value overwritten by a later poll');
   if (bad.length) throw new Error(bad.join(' | '));
   return 'imported ₹1,299 → reserved (160) / dispatched (161) → Shopify ₹1,899: Briyo keeps ₹1,299, Shopify ₹1,899 kept in source_payload; one value_locked conflict per order, shown in run details; 3 more polls → still one each';
+});
+
+await step('shopify orders: a Shopify cancellation is followed until the parcel leaves — packed / not ready → order and shipment cancelled, reserved stock released, "cancelled in Shopify"; dispatched → left open, one conflict, in "Courier updates to check"; shared parcel held; catch-up for orders already synced', async () => {
+  const bad = [];
+  const gql = shFake(() => SH.store);
+  const ix = (n) => SH.store.findIndex((x) => x.id === `${SH_PREFIX}${String(n).padStart(4, '0')}`);
+  const lines = [{ sku: `${TS}-SH-D3`, qty: 2 }];
+  // 850 packed + reserved, 851 not ready (nothing reserved), 852 dispatched, 853 + 854 share one packed parcel, 855 packed (catch-up).
+  const nums = [850, 851, 852, 853, 854, 855];
+  for (const n of nums) SH.store.push({ ...shOrder(n, { lines, created: shDays(0.3) }), updatedAt: new Date().toISOString() });
+  await runShopifySync({ window: { mode: 'incremental' }, dryRun: false, gql, actor: SH_ACTOR });
+  SH.store[ix(855)] = { ...SH.store[ix(855)], updatedAt: shDays(1) };   // Shopify will not send 855 again
+  let rows = await shOrders();
+  const oid = (n) => Number(byGid(rows, n).id);
+  const batch = (await receiveInventory({ sku_id: SH.d3, batch_number: 'SH-D3-CXL', expiry_date: dayOffset(400), quantity: 20, unit_cost: 100, request_id: rid() }, { actor: ACTOR })).batchId;
+  const dl = (await listCouriers()).find((c) => c.name === 'Delhivery');
+  const ship = {};
+  for (const [key, ids, status] of [[850, [850], 'packed'], [851, [851], 'not_ready'], [852, [852], 'packed'], [853, [853, 854], 'packed'], [855, [855], 'packed']]) {
+    const r = await createShipmentForOrders(ids.map(oid), { courier_partner_id: dl.id, tracking_id: `AWB-SHC-${key}-${SH_NUM}`, shipment_status: status }, { actor: ACTOR });
+    ship[key] = r.shipmentId;
+    if (key !== 851) await reserveShipmentStock(r.shipmentId, [{ batch_id: batch, quantity: 2 * ids.length }], { actor: ACTOR });
+  }
+  await addPhoto(oid(852));
+  { const sh = (await orderShipments(oid(852)))[0]; await updateShipment(oid(852), sh.id, { shipment_status: 'dispatched' }, { actor: ACTOR, version: sh.version }); }
+  const moves = (await shOps()).movements;
+  const active = async (sid) => (await getPool().query(`SELECT coalesce(sum(quantity), 0)::int n FROM inventory_reservations WHERE shipment_id = $1 AND status = 'active'`, [sid])).rows[0].n;
+  if (await active(ship[850]) !== 2 || await active(ship[853]) !== 4) bad.push('setup reservations');
+
+  // 855 is cancelled in Shopify "before this change": its payload already says so, but the order stayed open (as on live).
+  await getPool().query(`UPDATE orders SET source_payload = jsonb_set(source_payload, '{shopify,cancelled_at}', to_jsonb($2::text)) WHERE id = $1`, [oid(855), shDays(1)]);
+
+  // Shopify cancels 850–854.
+  const now = new Date().toISOString();
+  for (const n of [850, 851, 852, 854]) SH.store[ix(n)] = { ...shOrder(n, { created: SH.store[ix(n)].createdAt, lines, cancelled: true, fin: 'VOIDED' }), updatedAt: now };
+  const pre = await runShopifySync({ window: { mode: 'incremental' }, dryRun: true, gql });
+  if (pre.summary.shopifyCancellationsToFollow !== 3) bad.push(`preview to follow ${pre.summary.shopifyCancellationsToFollow}`);
+  if (byGid(await shOrders(), 850).order_status !== 'new' || await active(ship[850]) !== 2) bad.push('preview wrote');
+  const run = await runShopifySync({ window: { mode: 'incremental' }, dryRun: false, gql, actor: SH_ACTOR });
+  if (run.summary.shopifyCancellationsFollowed !== 2) bad.push(`followed ${run.summary.shopifyCancellationsFollowed}`);
+  rows = await shOrders();
+  const shipRow = async (sid) => (await getPool().query('SELECT shipment_status, version FROM order_shipments WHERE id = $1', [sid])).rows[0];
+  // Packed + reserved, and not ready: order and parcel cancelled, stock released, each step recorded "cancelled in Shopify".
+  for (const n of [850, 851]) {
+    if (byGid(rows, n).order_status !== 'cancelled') bad.push(`${n} order ${byGid(rows, n).order_status}`);
+    if ((await shipRow(ship[n])).shipment_status !== 'cancelled') bad.push(`${n} shipment ${(await shipRow(ship[n])).shipment_status}`);
+    if (await active(ship[n])) bad.push(`${n} still reserved`);
+    const evs = (await getPool().query(`SELECT event_type, metadata FROM order_events WHERE order_id = $1 AND metadata->>'reason' = 'cancelled in Shopify' ORDER BY id`, [oid(n)])).rows;
+    const types = evs.map((e) => e.event_type).join();
+    const want = n === 850 ? 'shipment_status_changed,stock_released,order_status_changed' : 'shipment_status_changed,order_status_changed';
+    if (types !== want) bad.push(`${n} events ${types}`);
+    const st = evs.find((e) => e.event_type === 'order_status_changed');
+    if (st?.metadata.changes?.order_status?.from !== 'new' || st?.metadata.changes?.order_status?.to !== 'cancelled' || !st?.metadata.shopify_cancelled_at) bad.push(`${n} status event ${JSON.stringify(st?.metadata)}`);
+  }
+  const rel = (await getPool().query(`SELECT close_reason FROM inventory_reservations WHERE shipment_id = $1`, [ship[850]])).rows;
+  if (!rel.length || rel.some((r) => r.close_reason !== 'cancelled in Shopify')) bad.push(`reservation close reason ${JSON.stringify(rel)}`);
+  // Dispatched: left as it is, no stock moved, one conflict, and it shows under "Courier updates to check".
+  if (byGid(rows, 852).order_status !== 'new' || (await shipRow(ship[852])).shipment_status !== 'dispatched') bad.push('dispatched order changed');
+  if ((await shOps()).movements !== moves) bad.push('stock moved');
+  const conflictKinds = async (n) => (await getPool().query(`SELECT metadata->>'kind' k FROM order_events WHERE order_id = $1 AND event_type = 'shopify_sync_conflict'`, [oid(n)])).rows.map((r) => r.k);
+  if ((await conflictKinds(852)).join() !== 'cancelled_after_dispatch') bad.push(`852 conflicts ${await conflictKinds(852)}`);
+  if ((await orderShipments(oid(852)))[0].courier_check !== 'cancelled_in_shopify') bad.push('852 drawer flag');
+  const inCheck = async (n) => (await listOrders({ view: 'courier_check', q: byGid(await shOrders(), n).source_order_id })).total;
+  if (await inCheck(852) !== 1) bad.push('852 not in Courier updates to check');
+  if (await inCheck(850)) bad.push('cancelled 850 in Courier updates to check');
+  // Shared parcel: 854 cancelled in Shopify, 853 still open → held, nothing changed, one conflict.
+  if (byGid(rows, 854).order_status !== 'new' || (await shipRow(ship[853])).shipment_status !== 'packed' || await active(ship[853]) !== 4) bad.push('shared parcel changed');
+  if ((await conflictKinds(854)).join() !== 'cancelled_with_shared_shipment') bad.push(`854 conflicts ${await conflictKinds(854)}`);
+  // Re-running the sync changes nothing more and records nothing twice.
+  const v850 = (await shipRow(ship[850])).version;
+  for (let i = 0; i < 2; i += 1) await runShopifySync({ window: { mode: 'incremental' }, dryRun: false, gql, actor: SH_ACTOR });
+  if ((await conflictKinds(852)).length !== 1 || (await conflictKinds(854)).length !== 1) bad.push('conflicts re-logged');
+  if ((await shipRow(ship[850])).version !== v850) bad.push('cancelled shipment touched again');
+  if ((await getPool().query(`SELECT count(*)::int n FROM order_events WHERE order_id = $1 AND event_type = 'order_status_changed'`, [oid(850)])).rows[0].n !== 1) bad.push('850 cancelled twice');
+
+  // Catch-up (scripts/follow-shopify-cancellations.js): 855 was never re-sent by Shopify. A dry run lists it and writes nothing;
+  // applying cancels it with its parcel and releases its stock.
+  const dry = await followShopifyCancellations(getPool(), { orderIds: [oid(855), oid(852)], actor: ACTOR, dryRun: true });
+  if (dry.cancelled.map((c) => c.id).join() !== String(oid(855)) || dry.flagged.map((f) => f.id).join() !== String(oid(852))) bad.push(`catch-up dry run ${JSON.stringify(dry)}`);
+  if ((await shipRow(ship[855])).shipment_status !== 'packed' || await active(ship[855]) !== 2) bad.push('dry run wrote');
+  const done = await inTransaction((client) => followShopifyCancellations(client, { orderIds: [oid(855), oid(852)], actor: ACTOR }));
+  rows = await shOrders();
+  if (done.cancelled.length !== 1 || done.cancelled[0].released !== 1 || byGid(rows, 855).order_status !== 'cancelled'
+    || (await shipRow(ship[855])).shipment_status !== 'cancelled' || await active(ship[855])) bad.push(`catch-up ${JSON.stringify(done)}`);
+  if ((await conflictKinds(852)).length !== 1) bad.push('catch-up re-logged the 852 conflict');
+  // A person confirms 852 (parcel came back): cancelling the order here takes it off "Courier updates to check".
+  { const o = byGid(rows, 852); await updateOrder(o.id, { order_status: 'cancelled' }, { actor: ACTOR, version: o.version }); }
+  if (await inCheck(852)) bad.push('852 still flagged after a person cancelled it');
+  if (bad.length) throw new Error(bad.join(' | '));
+  return 'packed + reserved and not-ready orders cancelled with their parcels, 2 units released, events "cancelled in Shopify"; dispatched one left open (no stock moved), one cancelled_after_dispatch conflict, flagged in the drawer and Courier updates to check until a person cancels it; shared parcel held with one conflict; re-runs change nothing; catch-up dry run writes nothing, apply cancels an already-synced order';
 });
 
 await step('shopify orders: manual duplicates held back; customer-data denial tolerated; audit rows; no credential anywhere', async () => {

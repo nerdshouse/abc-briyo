@@ -722,15 +722,21 @@ function renderDrawer() {
   renderIcons();
 }
 
-/** What a person must do about a Delta Velocity or Shiprocket parcel (lib/courier-check.js decides; the API sends courier_check). */
+/** What a person must do about a Delta Velocity or Shiprocket parcel, or one cancelled in Shopify after dispatch (lib/courier-check.js decides; the API sends courier_check). */
 const COURIER_CHECK = {
   left_not_dispatched: 'The courier has this parcel, but its stock has not left here yet: it could not be reserved automatically (an unmapped product, not enough stock, or no products on the order). Fix that and confirm the batches below, then set the shipment status to match.',
   delivery_attempted: 'Delivery was attempted and not completed. Follow up with the customer or the courier; the status is not changed for you.',
   booking_cancelled: 'This booking was cancelled in Delta Velocity or Shiprocket. Check whether the parcel was rebooked or is not going.',
+  cancelled_in_shopify: 'This order was cancelled in Shopify after its parcel was dispatched, so its stock has already been deducted and Briyo has not cancelled it. Check with the courier whether the parcel actually left. If it comes back (or never left), mark the shipment RTO and record the return in Inventory, then cancel the order here.',
 };
 /** The banner on a shipment mirrored from Shopify: Buy with Amazon (Amazon's stock), or Delta Velocity / Shiprocket (ours). */
 const AGGREGATOR_NAME = { deltavelocity: 'Delta Velocity', shiprocket: 'Shiprocket' };
 function externalBanner(ship) {
+  // Cancelled in Shopify after dispatch: any parcel, ours or an aggregator's.
+  if (ship.courier_check === 'cancelled_in_shopify') {
+    return `<div class="banner mock" role="status" style="margin:8px 0"><b>Courier update to check.</b> ${esc(COURIER_CHECK.cancelled_in_shopify)}</div>`
+      + externalBanner({ ...ship, courier_check: null });
+  }
   if (!ship.external_fulfillment_id) return '';
   const state = ship.external_carrier ? ` (${esc(ship.external_carrier)}${ship.external_display_status ? ` · ${esc(label(String(ship.external_display_status).toLowerCase()))}` : ''})` : '';
   if (ship.external_provider === 'bwa') {
@@ -1168,11 +1174,11 @@ function describeEvent(e) {
     case 'attached_to_shipment': return ['package', 'info', `Added to the shipment of order ${esc(md.lead_source_order_id)}${md.tracking_id ? ` (AWB ${esc(md.tracking_id)})` : ''}`];
     case 'detached_from_shipment': return ['package-minus', 'warn', 'Taken out of the shared shipment'];
     case 'order_created': return ['plus', 'info', `${md.source === 'amazon_import' ? 'Imported from Amazon ·' : md.source === 'shopify_sync' ? 'Imported from Shopify ·' : `Order created · ${esc(channelLabel(md.channel))}`} ${esc(md.shopify_name || md.source_order_id)}${md.order_value === null || md.order_value === undefined ? '' : ` · ${esc(money(md.order_value))}`}`];
-    case 'order_status_changed': return ['circle-dot', ch.order_status?.to === 'cancelled' ? 'bad' : '', `Order ${esc(label(ch.order_status?.from))} → <b>${esc(label(ch.order_status?.to))}</b>`];
+    case 'order_status_changed': return ['circle-dot', ch.order_status?.to === 'cancelled' ? 'bad' : '', `Order ${esc(label(ch.order_status?.from))} → <b>${esc(label(ch.order_status?.to))}</b>${md.reason === 'cancelled in Shopify' ? ' - followed the Shopify cancellation' : ''}`];
     case 'shipment_status_changed': {
       const to = ch.shipment_status?.to;
       const tone = to === 'delivered' ? 'good' : ['delivery_failed', 'rto', 'cancelled'].includes(to) ? 'bad' : 'info';
-      return ['truck', tone, `Shipment ${esc(label(ch.shipment_status?.from))} → <b>${esc(label(to))}</b>`];
+      return ['truck', tone, `Shipment ${esc(label(ch.shipment_status?.from))} → <b>${esc(label(to))}</b>${md.reason === 'cancelled in Shopify' ? ' - followed the Shopify cancellation' : ''}`];
     }
     case 'delivery_attempt_failed': return ['phone-missed', 'bad', `Delivery failed${md.attempts ? ` · attempt ${esc(md.attempts)}` : ''} · <b>${esc(md.reason || 'no reason given')}</b>${md.at ? ` · ${esc(dateTime(md.at))}` : ''}`];
     case 'rto_received_back': return ['undo-2', 'warn', `RTO parcel delivered back to us${md.at ? ` · ${esc(dateTime(md.at))}` : ''}`];
@@ -1211,7 +1217,7 @@ function describeEvent(e) {
     case 'item_match_superseded': return ['link', 'warn', `Shopify now sends code ${esc(md.code)} for a line matched by hand (was ${esc(md.from?.sku || '—')}, ${esc(md.from?.units_per_listing)} per listing) → ${md.to?.resolved ? `<b>${esc(md.to.sku)}</b>` : 'not mapped yet'}`];
     case 'item_removed': return ['package-minus', 'warn', `Product removed · ${esc(md.sku || md.retailer_product || 'line')} × ${esc(md.quantity)}`];
     case 'stock_returned': return ['undo-2', md.held ? 'warn' : 'info', `Return received${md.source === 'courier_rto' ? ' (RTO)' : ''} · ${(md.lines || []).map((x) => `${esc(x.sku)} ${esc(x.batch)} × ${esc(x.quantity)} ${x.condition === 'sellable' ? 'to stock' : esc(x.condition)}`).join(', ')}${md.reason ? ` — ${esc(md.reason)}` : ''}`];
-    case 'stock_released': return ['package-open', 'warn', `Reserved stock released${md.reason === 'order cancelled' ? ' — order cancelled' : ''}`];
+    case 'stock_released': return ['package-open', 'warn', `Reserved stock released${md.reason === 'order cancelled' ? ' — order cancelled' : md.reason === 'cancelled in Shopify' ? ' - cancelled in Shopify' : ''}`];
     case 'amazon_import_lines_locked': return ['lock', 'warn', `Amazon import did not change ${md.lines} item${md.lines > 1 ? 's' : ''}: stock for this order has already been dispatched`];
     default: return ['activity', '', esc(label(e.event_type))];
   }
