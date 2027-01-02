@@ -9217,6 +9217,13 @@ await step('Shiprocket tracking: failed attempts with reasons and RTO come strai
   tell[`${unknown.awb}R`] = td(21, [day2]);
   await run();
   if ((await ship(unknown)).ndr_attempts !== 1) bad.push('rebooked AWB not read');
+  // 46 days old: a failure known only from Shopify leaves the list, one Shiprocket still reports stays. 44 days: both stay.
+  const age = (days) => pool.query(`UPDATE orders SET order_date = now() - ($2 || ' days')::interval WHERE id = ANY($1)`, [[bwa.oid, unknown.oid], String(days)]);
+  await age(44);
+  if ((await inView('ndr')).split(',').sort().join() !== 'BWA,UNK') bad.push(`44 days: ${await inView('ndr')}`);
+  await age(46);
+  if (await inView('ndr') !== 'UNK') bad.push(`46 days: ${await inView('ndr')}`);
+  await age(1);
   await pool.query(`UPDATE order_shipments SET tracking_id = tracking_id || '2' WHERE id = $1`, [unknown.sid]);
   if (await inView('ndr') !== 'BWA') bad.push(`old AWB still counts: ${await inView('ndr')}`);
   const st = await shiprocketStatus();
