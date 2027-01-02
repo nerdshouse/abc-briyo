@@ -342,7 +342,9 @@ const BODIES = {
       <li>${stat('In transit', n(s.in_transit), { href: '/orders?view=in_transit' })}</li>
       <li>${stat('Delivered', n(s.delivered), { href: '/orders?view=delivered' })}</li>
     </ol>
-    ${group('Exceptions', `${signal('Failed / RTO', s.failed, { href: '/orders?view=failed', tone: 'critical' })}
+    ${group('Exceptions', `${signal('NDR (delivery failed)', s.ndr, { href: '/orders?view=ndr', tone: 'critical' })}
+      ${signal('RTO back, add stock', s.rto_back, { href: '/orders?view=rto_back', tone: 'warning' })}
+      ${signal('Failed / RTO', s.failed, { href: '/orders?view=failed', tone: 'critical' })}
 `)}`,
 
   // Catalogue and units on top; the stock and batch signals below, each calm at zero.
